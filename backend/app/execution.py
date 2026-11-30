@@ -1,15 +1,190 @@
-"""Safe execution boundary for future adapters. No shell commands are run here."""
+"""Bounded Codex CLI task runner for registered workspaces."""
+from __future__ import annotations
+import os, queue, re, shutil, signal, subprocess, threading, time
+from datetime import datetime, timezone
 from pathlib import Path
-from .projects import validate_project_path, list_projects, ProjectError
-from .tasks import record_task
+from .database import connect
+from .projects import ProjectError
 
-class ExecutionUnavailable(RuntimeError): pass
+MAX_OUTPUT = 200_000
+MAX_TASK_LENGTH = 4_000
+TIMEOUT_SECONDS = 900
+_lock = threading.RLock()
+_processes: dict[int, subprocess.Popen] = {}
+_threads: dict[int, threading.Thread] = {}
+_cancelled: set[int] = set()
 
-def record_execution_request(project_id: int, project_path: str, request: str):
- """Validate the registered workspace and record intent; execution remains disabled."""
- safe_path = validate_project_path(project_path)
- project = next((p for p in list_projects() if p['id'] == project_id), None)
- if project is None: raise ProjectError('Execution requests must target a registered project.')
- if safe_path != Path(project['path']): raise ProjectError('Execution path must match the registered project folder.')
- record_task('Execution request', project_id, 'execution_request', request[:4000])
- raise ExecutionUnavailable(f'Execution is not enabled. Request recorded for {safe_path.name}.')
+def _now(): return datetime.now(timezone.utc).isoformat()
+
+def _redact(text: str) -> str:
+    patterns = [r'\bsk-[A-Za-z0-9_-]{12,}', r'\bBearer\s+[A-Za-z0-9._~+/=-]{12,}', r'\bgh[pousr]_[A-Za-z0-9]{20,}', r'\bxox[baprs]-[A-Za-z0-9-]{12,}', r'(?i)(?:api[_-]?key|access[_-]?token|refresh[_-]?token)\s*[:=]\s*[\"\']?[^\s,;\"\']{8,}']
+    for pattern in patterns: text = re.sub(pattern, '[REDACTED]', text)
+    return text
+
+def codex_path():
+    path = shutil.which('codex')
+    return str(Path(path).resolve()) if path else None
+
+def codex_status():
+    path = codex_path()
+    installed = bool(path)
+    return {'available': installed, 'installed': installed, 'ready': None, 'readiness_note': 'Installation detected; sign-in and execution readiness are checked when a task runs.', 'path': path, 'timeout_seconds': TIMEOUT_SECONDS, 'output_limit_bytes': MAX_OUTPUT}
+
+def _codex_environment():
+    # Keep unrelated server secrets out of Codex's inherited environment.
+    env = {'PATH': os.environ.get('PATH', ''), 'HOME': os.environ.get('HOME', str(Path.home())), 'LANG': os.environ.get('LANG', 'C.UTF-8'), 'TMPDIR': os.environ.get('TMPDIR', '/tmp')}
+    for key in ('CODEX_HOME', 'XDG_CONFIG_HOME', 'TERM', 'PREFIX', 'LD_LIBRARY_PATH', 'LD_PRELOAD'):
+        if os.environ.get(key): env[key] = os.environ[key]
+    return env
+
+def _project(project_id: int):
+    with connect() as db:
+        row = db.execute('SELECT * FROM projects WHERE id=?', (project_id,)).fetchone()
+    if not row: raise ProjectError('Select a registered project before running a task.')
+    try: saved = Path(row['path']).resolve(strict=True)
+    except (OSError, RuntimeError): raise ProjectError('The registered project folder is no longer available.')
+    if not saved.is_dir() or str(saved) != row['path']:
+        raise ProjectError('The registered project path changed or resolves through a symlink. Register its resolved folder again.')
+    return row, saved
+
+def _directory_identity(path: Path):
+    info = path.stat()
+    return info.st_dev, info.st_ino
+
+def _task_dict(task_id: int):
+    with connect() as db:
+        row = db.execute('SELECT tasks.*, projects.name AS project_name FROM tasks LEFT JOIN projects ON projects.id=tasks.project_id WHERE tasks.id=?', (task_id,)).fetchone()
+    return dict(row) if row else None
+
+def submit_task(description: str, project_id: int):
+    description = description.strip()
+    if not description or len(description) > MAX_TASK_LENGTH: raise ValueError(f'Task description must be between 1 and {MAX_TASK_LENGTH} characters.')
+    executable = codex_path()
+    if not executable: raise RuntimeError('Codex CLI was not found on the backend PATH. Install it and restart the backend.')
+    project, folder = _project(project_id)
+    folder_identity = _directory_identity(folder)
+    with _lock:
+        if any(t.is_alive() for t in _threads.values()): raise RuntimeError('A Codex task is already running. Wait for it to finish or stop it first.')
+        with connect() as db:
+            cur = db.execute("INSERT INTO tasks(title,project_id,kind,status,details) VALUES('Codex task',?, 'codex', 'queued', ?)", (project_id, _redact(description)))
+            task_id = cur.lastrowid
+        worker = threading.Thread(target=_run, args=(task_id, executable, project_id, folder, folder_identity, description), daemon=True)
+        _threads[task_id] = worker
+        worker.start()
+    return _task_dict(task_id)
+
+def _run(task_id: int, executable: str, project_id: int, folder: Path, folder_identity, description: str):
+    with _lock:
+        if task_id in _cancelled:
+            with connect() as db: db.execute("UPDATE tasks SET status='cancelled',error='Task was stopped by the user.',finished_at=? WHERE id=?", (_now(), task_id))
+            _cancelled.discard(task_id)
+            return
+    start = time.monotonic()
+    with connect() as db: db.execute("UPDATE tasks SET status='running',started_at=? WHERE id=?", (_now(), task_id))
+    env = _codex_environment()
+    output, stderr = bytearray(), bytearray()
+    error = ''; code = None; final_status = 'failed'; proc = None
+    try:
+        # Re-read the registration immediately before launch. Also compare the
+        # directory identity to catch replacement of the canonical path.
+        _, launch_folder = _project(project_id)
+        if launch_folder != folder or _directory_identity(launch_folder) != folder_identity:
+            raise ProjectError('The registered project folder changed before Codex could start.')
+        args = [executable, 'exec', '--json', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--cd', str(launch_folder)]
+        proc = subprocess.Popen(args, cwd=str(launch_folder), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, bufsize=0)
+        with _lock: _processes[task_id] = proc
+        assert proc.stdin and proc.stdout and proc.stderr
+        proc.stdin.write(description.encode('utf-8')); proc.stdin.close()
+        chunks: queue.Queue = queue.Queue(maxsize=8)
+        discard_output = threading.Event()
+        def collect(stream, label):
+            try:
+                while True:
+                    data = stream.read(4096)
+                    if not data: break
+                    if discard_output.is_set():
+                        continue
+                    # Bounded backpressure while the consumer is active. Once
+                    # the cap is reached, readers keep draining pipes but drop
+                    # bytes so the child cannot deadlock on a full pipe.
+                    while not discard_output.is_set():
+                        try:
+                            chunks.put((label, data), timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+            finally:
+                while True:
+                    try:
+                        chunks.put((label, None), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        readers = [threading.Thread(target=collect, args=(proc.stdout, 'out'), daemon=True), threading.Thread(target=collect, args=(proc.stderr, 'err'), daemon=True)]
+        for reader in readers: reader.start()
+        closed = set()
+        while len(closed) < 2 or proc.poll() is None:
+            try: label, data = chunks.get(timeout=0.1)
+            except queue.Empty: label, data = None, None
+            if label and data is None: closed.add(label)
+            elif label and data:
+                with _lock:
+                    target = output if label == 'out' else stderr
+                    remaining = max(0, MAX_OUTPUT - len(output) - len(stderr))
+                    if remaining > 0: target.extend(data[:remaining])
+                    if len(data) > remaining and not error:
+                        error = 'Output limit reached; remaining output was discarded.'
+                        discard_output.set()
+                        _terminate(proc)
+                with connect() as db:
+                    db.execute('UPDATE tasks SET output=?,stderr=? WHERE id=?', (_redact(output.decode('utf-8','replace')), _redact(stderr.decode('utf-8','replace')), task_id))
+            if proc.poll() is None and time.monotonic() - start > TIMEOUT_SECONDS:
+                error = f'Task exceeded the {TIMEOUT_SECONDS}-second time limit.'; _terminate(proc)
+            with _lock:
+                if task_id in _cancelled and proc.poll() is None:
+                    error = 'Task was stopped by the user.'; _terminate(proc)
+        for reader in readers: reader.join(timeout=1)
+        code = proc.wait(timeout=3)
+        with _lock: final_status = 'cancelled' if task_id in _cancelled else ('failed' if error or code != 0 else 'successful')
+    except Exception as exc:
+        error = f'Could not run Codex: {type(exc).__name__}: {exc}'[:1000]
+        if proc and proc.poll() is None: _terminate(proc)
+    finally:
+        if proc:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream and not stream.closed:
+                    try: stream.close()
+                    except OSError: pass
+        with _lock:
+            _processes.pop(task_id, None); _cancelled.discard(task_id)
+        duration = round(time.monotonic() - start, 3)
+        with connect() as db:
+            db.execute('UPDATE tasks SET status=?,output=?,stderr=?,error=?,exit_code=?,duration_seconds=?,finished_at=? WHERE id=?', (final_status, _redact(output.decode('utf-8','replace')), _redact(stderr.decode('utf-8','replace')), _redact(error), code, duration, _now(), task_id))
+
+def _terminate(proc):
+    try: os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, AttributeError):
+        try: proc.terminate()
+        except ProcessLookupError: pass
+    try: proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, AttributeError): proc.kill()
+
+def get_task(task_id: int):
+    task = _task_dict(task_id)
+    if not task or task['kind'] != 'codex': raise ProjectError('Codex task not found.')
+    return task
+
+def cancel_task(task_id: int):
+    task = get_task(task_id)
+    if task['status'] not in ('queued','running'): raise ProjectError('This task is already finished.')
+    with _lock:
+        _cancelled.add(task_id)
+        proc = _processes.get(task_id)
+        if proc and proc.poll() is None: _terminate(proc)
+    return get_task(task_id)
+
+def active_project_id():
+    with connect() as db: row = db.execute("SELECT value FROM settings WHERE key='active_project_id'").fetchone()
+    return int(row['value']) if row and row['value'].isdigit() else None

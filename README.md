@@ -1,28 +1,33 @@
-# Universal AI Dev — Version 1 foundation
+# Universal AI Dev — Version 2
 
-A local-first development workspace for Termux, with a responsive React dashboard and a FastAPI service backed by SQLite. Version 1 provides real project registration, selection, and system status. AI planning, voice, screenshot analysis, Codex execution, automated commits, and deployment are integration points for later versions; they are not simulated or enabled here.
+A local-first development workspace for Termux, with a responsive React dashboard and a FastAPI service backed by SQLite. Version 2 adds real non-interactive Codex CLI tasks in the active registered project. The service never accepts shell commands or arbitrary execution paths from the browser.
 
 ## Requirements
 
-Termux on Android with network access for initial package installation. The supported install script uses Termux's `pkg` and installs Python, Node.js, and Git. For other platforms, use Python 3.10+, Node.js 18+, and npm, then follow the manual setup below. The backend uses SQLite from Python's standard library.
+Termux on Android with network access for package installation. The supported installer uses Termux `pkg` for Python, Node.js, and Git. Install Codex CLI separately using the [official Codex CLI instructions](https://developers.openai.com/codex/cli) and make sure `codex` is on the same `PATH` used to start the backend. For other platforms, use Python 3.10+, Node.js 18+, npm, and Codex CLI.
 
-## Termux quick start
+## Termux install and startup
 
 From the repository root:
 
 ```sh
 chmod +x scripts/install-termux.sh scripts/start.sh
 ./scripts/install-termux.sh
+```
+
+Install Codex CLI separately and complete its login from Termux. Then start the app:
+
+```sh
 ./scripts/start.sh
 ```
 
-Open `http://127.0.0.1:5173` in the device browser. Keep the Termux session running while using the app. The API binds to `127.0.0.1:8000`; it is not exposed to the local network. Stop the app with Ctrl+C.
+Open `http://127.0.0.1:5173` in the device browser. Keep Termux running while using the app. The API binds to `127.0.0.1:8000`; stop the app with Ctrl+C.
 
-Termux may need storage access if you want to register folders under shared Android storage. Run `termux-setup-storage` in Termux and accept Android's prompt, then use the real path shown under `$HOME/storage` (for example `~/storage/shared/Projects/example`).
+Termux may need storage access for projects under shared Android storage. Run `termux-setup-storage`, accept Android's prompt, and register the actual path shown under `$HOME/storage`.
 
-## Manual setup (Windows/Linux/macOS)
+## Manual setup
 
-Use two terminals from the repository root:
+From the repository root:
 
 ```sh
 python -m pip install -r backend/requirements.txt
@@ -41,29 +46,54 @@ Frontend terminal:
 cd frontend && npm run dev -- --host 127.0.0.1
 ```
 
-Then open `http://127.0.0.1:5173`. The frontend dev server proxies `/api` calls to the local backend. Set `UAD_PORT` if you need another API port; update `frontend/vite.config.ts` proxy to match. The current start script is Termux-oriented; manual commands are portable.
+Open `http://127.0.0.1:5173`. The frontend dev server proxies `/api` to the backend. Set `UAD_PORT` if the API uses another port and update `frontend/vite.config.ts` to match. The bundled start script is Termux-oriented.
 
-## Projects and data
+## Use Codex tasks
 
-Use **Projects → Add project** and enter an absolute local folder path. `~` is expanded by the backend. The folder must already exist. Technology is inferred from common project markers. Project data and settings are stored in `data/universal_ai_dev.sqlite3`; this file is ignored by Git. Removing a project deletes only its database registration and never deletes the project folder. `UNIVERSAL_AI_DEV_DATA` and `UNIVERSAL_AI_DEV_DB` can override the data directory and database file.
+1. In **Projects**, add an existing folder and make it active.
+2. In **AI assistant**, enter a task description and select **Run task**.
+3. Follow the task status and output panel. Stop a queued or running task with **Stop task**.
 
-## Integrations and security
+The backend resolves the `codex` executable from its real `PATH`, invokes `codex exec --json --sandbox workspace-write --skip-git-repo-check --cd <registered-project>` with the task sent on stdin, and records stdout, stderr, exit code, duration, timestamps, and status in SQLite. Those arguments were checked against the installed Termux CLI help during implementation. The app does not commit, push, or deploy automatically. Codex may still make source changes that its task requests.
 
-No paid API key is required to launch. The assistant page reports provider configuration honestly. `OPENAI_API_KEY` is only detected as backend environment configuration in this version; there is no provider implementation or call yet. ChatGPT account access is not automatic. Codex CLI status is detected, but execution is disabled.
+Task descriptions are limited to 4,000 characters, captured combined output is limited to 200,000 bytes, and each run has a 15-minute timeout. Only one task runs at a time. Task history remains on this device in the local database.
 
-The backend has a provider interface and a future execution boundary. The execution boundary validates an existing folder and records the request, but does not execute it. There is no arbitrary shell API. API keys must stay in backend environment variables; `.env.example` documents optional settings and `.env` is ignored. Keep the API bound to localhost unless you add authentication and network protections.
+## Security boundaries and limitations
+
+- The browser sends a task description only. The backend chooses the active project from SQLite; no project path or command is accepted for execution.
+- The registered folder is resolved again before launch and must still match the saved canonical path. Codex receives that folder as its working directory and `--cd` root.
+- The service uses argument-list process invocation, not a shell, and does not pass the backend's full environment to Codex. `HOME`/`CODEX_HOME` remain available so Codex can use its local sign-in. API keys and unrelated environment values are not forwarded.
+- Codex's `workspace-write` sandbox confines writes to its workspace, but Termux does not provide the OS-level isolation needed to guarantee that Codex cannot read files outside the project. Treat this as local trusted-user automation and do not register projects containing code you do not trust. Review changes before using them.
+- The dashboard and API are intended for localhost. They do not include user authentication or CSRF protection for access from other devices. Do not expose the backend to a network.
+- Stopping terminates the Codex process group on Termux. A child process that deliberately escapes that group may not stop with it.
+- Codex availability is based on the executable visible to the backend. If Codex CLI changes its command flags, check `codex exec --help` and update the backend invocation before upgrading.
+
+## Data
+
+Project registrations, settings, and task history are stored in `data/universal_ai_dev.sqlite3`. `UNIVERSAL_AI_DEV_DATA` and `UNIVERSAL_AI_DEV_DB` can override the paths. Removing a project removes only its registration. Existing Version 1 databases are upgraded automatically when the backend starts.
 
 ## API
 
 - `GET /api/health` — local service health
-- `GET /api/projects` — registered folders and active selection
-- `POST /api/projects` — register `{ "path": "/absolute/path" }`
-- `POST /api/projects/{id}/activate` — select active project
-- `DELETE /api/projects/{id}` — remove registration only
-- `GET /api/system/status` — local tools, database, and integration state
-- `GET /api/tasks` — recorded workspace task history
+- `GET /api/projects`, `POST /api/projects`, `POST /api/projects/{id}/activate`, `DELETE /api/projects/{id}` — project management
+- `GET /api/system/status` — tools and integration status
+- `GET /api/codex/status` — Codex executable and active project status
+- `POST /api/codex/tasks` — submit `{ "description": "..." }` for the active registered project
+- `GET /api/codex/tasks/{id}` — task status and captured output
+- `GET /api/codex/tasks/{id}/output` — execution output, stderr, error, and exit code
+- `POST /api/codex/tasks/{id}/cancel` — stop a queued or running task
+- `GET /api/tasks` — workspace activity history
 
-Interactive API documentation is available at `http://127.0.0.1:8000/docs` while the backend runs.
+Interactive API documentation is at `http://127.0.0.1:8000/docs` while the backend runs.
+
+## Troubleshooting
+
+- **Codex not found:** run `command -v codex` in the same Termux session, complete the Codex CLI installation, and restart the backend.
+- **Codex cannot authenticate:** sign in with Codex CLI in Termux and verify its normal `HOME` or `CODEX_HOME` location is accessible to the backend process.
+- **No active project:** register a real existing folder and choose **Make active** in Projects.
+- **Project path rejected:** re-register the canonical folder path. A moved, removed, or symlink-retargeted project must not run until registered again.
+- **Task failed or timed out:** inspect the output and standard error shown in AI assistant. Network access, Codex authentication, CLI updates, Android process limits, and Termux storage permissions can affect a run.
+- **Port already in use:** set `UAD_PORT` for the backend and update the Vite proxy target in `frontend/vite.config.ts`.
 
 ## Validation
 
@@ -72,5 +102,3 @@ PYTHONPATH=backend python -m unittest discover -s backend -p 'test*.py'
 cd frontend && npm run build
 PYTHONPATH=backend python -c 'from app.main import app; print(app.title)'
 ```
-
-The Termux installer and runtime cannot be executed on non-Android environments; the manual setup and platform-neutral checks cover those environments. GitHub CLI, Codex CLI, and Vercel CLI are optional and are reported as missing when unavailable.

@@ -33,16 +33,15 @@ class BackendTests(unittest.TestCase):
   set_active(project['id']); remove_project(project['id'])
   kinds = [task['kind'] for task in list_tasks()]
   self.assertEqual(kinds[:3], ['project_removed', 'project_activated', 'project_added'])
- def test_execution_requires_registered_matching_project(self):
+ def test_execution_requires_registered_project_id(self):
   from app.projects import add_project, ProjectError
-  from app.execution import record_execution_request, ExecutionUnavailable
+  from app.execution import _project
   folder = Path(self.temp.name) / 'workspace'; folder.mkdir()
   project, _ = add_project(str(folder))
-  with self.assertRaises(ExecutionUnavailable):
-   record_execution_request(project['id'], str(folder), 'inspect project')
-  other = Path(self.temp.name) / 'other'; other.mkdir()
-  with self.assertRaises(ProjectError):
-   record_execution_request(project['id'], str(other), 'unexpected folder')
+  registered, resolved = _project(project['id'])
+  self.assertEqual(registered['id'], project['id'])
+  self.assertEqual(resolved, folder.resolve())
+  with self.assertRaises(ProjectError): _project(project['id'] + 1000)
  def test_ai_provider_is_explicitly_unconfigured(self):
   from app.ai import UnconfiguredProvider
   with self.assertRaisesRegex(RuntimeError, 'No AI provider'): UnconfiguredProvider().plan('hello')

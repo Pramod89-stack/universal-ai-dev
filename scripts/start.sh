@@ -8,4 +8,4 @@ API_PID=$!
 cd "$ROOT_DIR/frontend"
 cleanup(){ kill "$API_PID" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
-npm run dev -- --host 0.0.0.0
+npm run dev -- --host 127.0.0.1
