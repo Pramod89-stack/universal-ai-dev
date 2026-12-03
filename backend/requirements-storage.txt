@@ -1,0 +1,2 @@
+# Install alongside requirements.txt only for the optional S3-compatible adapter.
+boto3>=1.35,<2

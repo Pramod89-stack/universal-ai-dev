@@ -136,6 +136,29 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('project changed', result['error'])
 
+    def test_apply_requires_matching_review_and_cannot_reuse_it(self):
+        from app.tasks import record_task
+        import base64, hashlib, json
+        task = record_task('review', self.project['id'], kind='codex')
+        before = {k:v['sha256'] for k,v in self.execution._walk_files(self.project_dir, skip_git=True).items()}
+        changes = [
+            {'path':'new.txt','status':'added','unsafe_symlink':False,'before_sha256':None,
+             'after_sha256':hashlib.sha256(b'approved content').hexdigest(),
+             'content_base64':base64.b64encode(b'approved content').decode()},
+            {'scope_valid':True,'rejected_paths':[]},
+        ]
+        from app.database import connect
+        with connect() as db:
+            db.execute("UPDATE tasks SET status='successful',changes_json=?,approved_paths_json=?,project_manifest_json=? WHERE id=?",
+                (json.dumps(changes), json.dumps(['new.txt']), json.dumps(before), task['id']))
+        digest = hashlib.sha256(json.dumps(changes, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        with self.assertRaisesRegex(Exception, 'allowlist|Review'):
+            self.execution.apply_review(task['id'], '0' * 64)
+        self.execution.apply_review(task['id'], digest)
+        self.assertEqual((self.project_dir / 'new.txt').read_text(), 'approved content')
+        with self.assertRaisesRegex(Exception, 'already applied|changed since'):
+            self.execution.apply_review(task['id'], digest)
+
     def test_task_history_omits_prompt_output_and_paths(self):
         from app.tasks import list_tasks
         task = self.execution.submit_task('prompt must stay private', self.project['id'])
@@ -154,3 +177,84 @@ class CodexTests(unittest.TestCase):
         self.assertTrue(self.project_dir.exists())
 
 if __name__ == '__main__': unittest.main()
+
+class IsolatedWorkspaceSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.project = self.root / 'project'; self.project.mkdir()
+        (self.project / 'existing.txt').write_text('user change stays here')
+        from app.execution import _snapshot, _collect_changes
+        self.snapshot, self.collect = _snapshot, _collect_changes
+        self.copy = self.root / 'isolated'; self.copy.mkdir()
+        self.baseline = self.snapshot(self.project, self.copy)
+
+    def tearDown(self): self.temp.cleanup()
+
+    def test_approved_modified_and_untracked_files_are_reviewed(self):
+        (self.copy / 'existing.txt').write_text('agent update')
+        (self.copy / 'new.txt').write_text('new content')
+        changes, invalid = self.collect(self.copy, self.baseline, ['existing.txt', 'new.txt'])
+        self.assertEqual(invalid, [])
+        self.assertEqual([(x['path'], x['status']) for x in changes], [('existing.txt', 'modified'), ('new.txt', 'added')])
+        import base64
+        self.assertEqual(base64.b64decode(changes[1]['content_base64']), b'new content')
+
+    def test_unauthorized_changes_are_rejected_and_preserved_for_review(self):
+        (self.copy / 'private.txt').write_text('keep for review')
+        changes, invalid = self.collect(self.copy, self.baseline, ['allowed.txt'])
+        self.assertEqual(invalid, ['private.txt'])
+        import base64
+        self.assertEqual(base64.b64decode(changes[0]['content_base64']), b'keep for review')
+
+    def test_traversal_allowlist_is_rejected(self):
+        from app.workflows import _valid_approved_path
+        self.assertFalse(_valid_approved_path('../outside'))
+        self.assertFalse(_valid_approved_path('/absolute'))
+        self.assertFalse(_valid_approved_path('folder/../../outside'))
+        self.assertFalse(_valid_approved_path('.git/config'))
+        self.assertTrue(_valid_approved_path('src/main.py'))
+
+    def test_symlink_changes_are_rejected_and_link_target_is_retained(self):
+        outside = self.root / 'outside'; outside.write_text('untouched')
+        (self.copy / 'attack').symlink_to(outside)
+        changes, invalid = self.collect(self.copy, self.baseline, ['attack'])
+        self.assertEqual(invalid, ['attack'])
+        self.assertTrue(changes[0]['unsafe_symlink'])
+        self.assertEqual((self.copy / 'attack').readlink(), outside)
+        self.assertEqual(outside.read_text(), 'untouched')
+
+    def test_isolated_snapshot_does_not_change_existing_user_files(self):
+        (self.copy / 'existing.txt').write_text('agent change')
+        self.assertEqual((self.project / 'existing.txt').read_text(), 'user change stays here')
+        changes, invalid = self.collect(self.copy, self.baseline, ['existing.txt'])
+        self.assertEqual(invalid, [])
+        self.assertEqual(changes[0]['status'], 'modified')
+
+    def test_interrupted_workspace_is_saved_for_review_and_logs_remain(self):
+        from app import database, execution
+        old_path = database.DB_PATH
+        self.addCleanup(setattr, database, 'DB_PATH', old_path)
+        database.DB_PATH = self.root / 'recovery.sqlite3'
+        database.initialize()
+        from app.projects import add_project
+        project, _ = add_project(str(self.project))
+        task_id = None
+        from app.tasks import record_task
+        task = record_task('interrupted', project['id'], kind='codex'); task_id = task['id']
+        self.execution = execution
+        parent = Path(tempfile.mkdtemp(prefix='uad-task-'))
+        workdir = parent / 'workspace'; workdir.mkdir()
+        (workdir / 'new.txt').write_text('survives restart')
+        from app.database import connect
+        with connect() as db:
+            db.execute("UPDATE tasks SET status='running',output='saved logs',workspace_path=?,project_manifest_json='{}',approved_paths_json=? WHERE id=?", (str(parent), '[\"new.txt\"]', task['id']))
+        self.execution.recover_interrupted_tasks()
+        recovered = self.execution.get_task(task['id'])
+        self.assertEqual(recovered['status'], 'failed')
+        self.assertEqual(recovered['output'], 'saved logs')
+        self.assertEqual(recovered['changes'][0]['path'], 'new.txt')
+        import base64
+        self.assertEqual(base64.b64decode(recovered['changes'][0]['content_base64']), b'survives restart')
+        self.assertFalse(parent.exists())
+        database.DB_PATH = old_path

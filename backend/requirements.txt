@@ -1,3 +1,6 @@
 fastapi>=0.99,<0.100
 uvicorn>=0.27,<1
 pydantic>=1.10.21,<2
+
+# PostgreSQL driver and bounded connection pool for hosted deployments
+psycopg[binary,pool]>=3.2,<4

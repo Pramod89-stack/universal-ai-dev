@@ -1,0 +1,20 @@
+# RuntimeClass template for a gVisor sandbox node pool.
+#
+# Install gVisor and its containerd shim first, then confirm the handler name
+# matches the node installation. Do not use runc or Docker alone as isolation.
+# Kata and Firecracker use the same pattern with their own handler names.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+# Restrict sandbox Jobs to dedicated, tainted nodes if your cluster supports
+# dedicated sandbox node pools. Adjust these values for the target platform.
+# scheduling:
+#   nodeSelector:
+#     sandbox.uad.dev/runtime: gvisor
+#   tolerations:
+#     - key: sandbox.uad.dev/runtime
+#       operator: Equal
+#       value: gvisor
+#       effect: NoSchedule

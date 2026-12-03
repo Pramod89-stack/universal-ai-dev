@@ -1,0 +1,341 @@
+"""Hardened hosted-worker lifecycle client.
+
+The client speaks only to the API over TLS, follows no redirects, bounds every
+response, renews its lease every third of the lease interval, and never reports
+success after a lost lease or cancellation. It does not execute project code by
+itself: an explicit fixed-interface executor must be supplied.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import random
+import re
+import signal
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+SUPPORTED_JOB_TYPES = frozenset({'approved_workflow'})
+SUPPORTED_PAYLOADS = {'approved_workflow': {'operation': 'approved_workflow_review'}}
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_TRANSFER_BYTES = 25_000_000
+MAX_REQUEST_BYTES = 34_000_000
+_ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+
+
+class LeaseLost(RuntimeError):
+    pass
+
+
+class JobCancelled(RuntimeError):
+    pass
+
+
+class ProtocolError(ValueError):
+    pass
+
+
+def job_is_supported(job):
+    payload = job.get('payload')
+    if isinstance(payload, str):
+        try: payload = json.loads(payload)
+        except (TypeError, ValueError): return False
+    return job.get('job_type') in SUPPORTED_JOB_TYPES and payload == SUPPORTED_PAYLOADS.get(job.get('job_type'))
+
+
+def _job_id(value):
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise ProtocolError('Invalid job identity.')
+    return value
+
+
+def _parse_time(value):
+    if not value: return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def backoff_delay(attempt, base=1.0, maximum=30.0, rng=None):
+    """Bounded exponential backoff with full jitter."""
+    attempt = max(0, int(attempt))
+    rng = rng or random
+    ceiling = min(float(maximum), float(base) * (2 ** min(attempt, 16)))
+    return max(0.0, rng.uniform(0, ceiling))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, 'Redirects are not permitted.', headers, fp)
+
+
+class QueueClient:
+    def __init__(self, api_url, token, worker_id=None, timeout=10, *, allow_insecure_http=None,
+                 max_response_bytes=MAX_RESPONSE_BYTES, opener=None):
+        if not isinstance(api_url, str) or not api_url.strip():
+            raise ProtocolError('A worker API URL is required.')
+        parsed = urllib.parse.urlsplit(api_url.strip())
+        if parsed.scheme not in {'https', 'http'} or not parsed.hostname or parsed.username or parsed.password:
+            raise ProtocolError('Worker API URL must be an HTTPS origin.')
+        if allow_insecure_http is None:
+            allow_insecure_http = os.environ.get('UAD_WORKER_ALLOW_INSECURE_HTTP', '').lower() in {'1', 'true', 'yes'}
+        loopback = parsed.hostname in {'127.0.0.1', '::1', 'localhost'}
+        if parsed.scheme != 'https' and not (allow_insecure_http and loopback):
+            raise ProtocolError('Worker API URL must use TLS.')
+        if not token or not isinstance(token, str):
+            raise ProtocolError('A worker credential is required.')
+        self.api_url = api_url.rstrip('/')
+        self.token = token
+        self.worker_id = worker_id or f'{socket.gethostname()}-{uuid.uuid4()}'
+        self.timeout = max(1, min(float(timeout), 60))
+        self.max_response_bytes = max(1024, int(max_response_bytes))
+        self.opener = opener or urllib.request.build_opener(_NoRedirect())
+
+    def _request(self, path, payload, *, max_response_bytes=None):
+        if not isinstance(path, str) or not path.startswith('/api/internal/queue/') or '..' in path:
+            raise ProtocolError('Invalid queue endpoint.')
+        body = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+        if len(body) > MAX_REQUEST_BYTES:
+            raise ProtocolError('Request body exceeds the size limit.')
+        limit = max_response_bytes or self.max_response_bytes
+        request = urllib.request.Request(
+            self.api_url + path, data=body,
+            headers={'Content-Type': 'application/json', 'Accept': 'application/json',
+                     'Authorization': 'Bearer ' + self.token,
+                     'User-Agent': 'uad-worker/1'},
+            method='POST',
+        )
+        with self.opener.open(request, timeout=self.timeout) as response:
+            length = response.headers.get('Content-Length')
+            if length is not None:
+                try:
+                    if int(length) > limit:
+                        raise ProtocolError('Response exceeds the size limit.')
+                except ValueError:
+                    raise ProtocolError('Invalid response length.')
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise ProtocolError('Response exceeds the size limit.')
+        return data
+
+    def call(self, path, payload):
+        data = self._request(path, payload)
+        try: result = json.loads(data)
+        except (TypeError, ValueError): raise ProtocolError('Worker API returned invalid JSON.') from None
+        if not isinstance(result, dict): raise ProtocolError('Worker API returned an invalid response.')
+        return result
+
+    def claim(self):
+        return self.call('/api/internal/queue/claim', {'worker_id': self.worker_id}).get('job')
+
+    def acknowledge(self, job_id, attempt_generation=None):
+        return self.call(f'/api/internal/queue/{_job_id(job_id)}/ack',
+                         {'worker_id': self.worker_id, 'attempt_generation': attempt_generation})
+
+    def heartbeat(self, job_id, attempt_generation=None):
+        return self.call(f'/api/internal/queue/{_job_id(job_id)}/heartbeat',
+                         {'worker_id': self.worker_id, 'attempt_generation': attempt_generation})
+
+    def finish(self, job_id, error=None, *, retryable=True, attempt_generation=None):
+        return self.call(f'/api/internal/queue/{_job_id(job_id)}/finish',
+                         {'worker_id': self.worker_id, 'attempt_generation': attempt_generation,
+                          'error': (str(error)[:4000] if error is not None else None), 'retryable': bool(retryable)})
+
+    def snapshot(self, job_id, attempt_generation, transfer_token):
+        return self._request(f'/api/internal/queue/{_job_id(job_id)}/snapshot',
+                             {'worker_id': self.worker_id, 'attempt_generation': attempt_generation,
+                              'transfer_token': transfer_token},
+                             max_response_bytes=MAX_TRANSFER_BYTES)
+
+    def upload_result(self, job_id, attempt_generation, transfer_token, base_snapshot_digest, archive):
+        if len(archive) > MAX_TRANSFER_BYTES:
+            raise ProtocolError('Result archive exceeds the size limit.')
+        return self.call(f'/api/internal/queue/{_job_id(job_id)}/result', {
+            'worker_id': self.worker_id,
+            'attempt_generation': attempt_generation,
+            'transfer_token': transfer_token,
+            'base_snapshot_digest': base_snapshot_digest,
+            'result_archive_base64': base64.b64encode(archive).decode('ascii'),
+        })
+
+
+class JobLifecycle:
+    """Claim -> ack -> heartbeat/cancel polling -> executor -> finish."""
+
+    def __init__(self, client, job, executor, *, lease_seconds=60, stop_event=None,
+                 sleep=time.sleep, clock=time.monotonic, heartbeat_interval=None):
+        self.client = client
+        self.job = job
+        self.executor = executor
+        self.lease_seconds = max(15, int(lease_seconds))
+        self.stop_event = stop_event or threading.Event()
+        self.sleep = sleep
+        self.clock = clock
+        self.heartbeat_interval = heartbeat_interval
+
+    def run(self):
+        job = self.job
+        if not isinstance(job, dict):
+            raise ProtocolError('Claimed job is invalid.')
+        job_id = _job_id(job.get('id'))
+        generation = job.get('attempt_generation')
+        if not isinstance(generation, int) or generation < 0:
+            raise ProtocolError('Claimed job has no attempt generation.')
+        ack = self.client.acknowledge(job_id, attempt_generation=generation)
+        if ack.get('state') == 'cancelled':
+            return 'cancelled'
+        cancelled = threading.Event()
+        lease_lost = threading.Event()
+        stop_heartbeat = threading.Event()
+        interval = max(0.01, float(self.heartbeat_interval)) if self.heartbeat_interval is not None else max(1.0, self.lease_seconds / 3.0)
+        local_lease = self.clock() + self.lease_seconds
+
+        def beat():
+            nonlocal local_lease
+            consecutive_failures = 0
+            while not stop_heartbeat.wait(interval):
+                if self.clock() > local_lease:
+                    lease_lost.set()
+                    cancelled.set()
+                    return
+                try:
+                    result = self.client.heartbeat(job_id, attempt_generation=generation)
+                    consecutive_failures = 0
+                    if result.get('valid') is not True:
+                        lease_lost.set()
+                        cancelled.set()
+                        return
+                    if result.get('cancel_requested'):
+                        cancelled.set()
+                        return
+                    local_lease = self.clock() + self.lease_seconds
+                except Exception:
+                    consecutive_failures += 1
+                    # A transient API failure is tolerated only until the
+                    # locally known lease window is exhausted.
+                    if consecutive_failures >= 3 and self.clock() > local_lease:
+                        lease_lost.set()
+                        cancelled.set()
+                        return
+
+        heartbeat = threading.Thread(target=beat, name='job-heartbeat', daemon=True)
+        heartbeat.start()
+        deadline = _parse_time(job.get('deadline_at'))
+        result = None
+        execute_error = None
+        try:
+            if deadline is not None and deadline <= datetime.now(timezone.utc):
+                raise JobCancelled('Execution deadline already expired.')
+            result = self.executor.run(job, cancel_event=cancelled, stop_event=self.stop_event)
+            if not isinstance(result, dict):
+                raise ProtocolError('Executor returned an invalid result.')
+        except JobCancelled as exc:
+            execute_error = exc
+        except Exception as exc:
+            execute_error = exc
+        finally:
+            stop_heartbeat.set()
+            heartbeat.join(timeout=2)
+
+        if lease_lost.is_set():
+            raise LeaseLost('Lease was lost; no success or failure is reported for this attempt.')
+        if self.stop_event.is_set():
+            self._finish_failure(job_id, generation, 'Worker shutting down; job released for recovery.', retryable=True)
+            raise JobCancelled('Worker shut down during execution.')
+        if cancelled.is_set():
+            self._finish_failure(job_id, generation, 'Cancellation was requested.', retryable=False)
+            return 'cancelled'
+        if deadline is not None and datetime.now(timezone.utc) >= deadline:
+            self._finish_failure(job_id, generation, 'Execution deadline exceeded locally.', retryable=True)
+            raise JobCancelled('Execution deadline exceeded.')
+        if execute_error is not None:
+            self._finish_failure(job_id, generation, f'{type(execute_error).__name__}: {execute_error}', retryable=True)
+            return 'failed'
+        if result.get('success') is not True:
+            error = result.get('error') or 'Executor reported failure.'
+            self.client.finish(job_id, str(error), retryable=bool(result.get('retryable', True)),
+                               attempt_generation=generation)
+            return 'failed'
+        # Final check immediately before success. Cancellation may have arrived
+        # while the executor was returning.
+        if cancelled.is_set() or lease_lost.is_set() or self.stop_event.is_set():
+            self._finish_failure(job_id, generation, 'Job was cancelled before success could be reported.', retryable=False)
+            return 'cancelled'
+        self.client.finish(job_id, attempt_generation=generation)
+        return 'completed'
+
+    def _finish_failure(self, job_id, generation, message, *, retryable):
+        try:
+            self.client.finish(job_id, message, retryable=retryable, attempt_generation=generation)
+        except Exception:
+            # Never turn a failed release into a success report.
+            pass
+
+
+def process_job(client, job, executor=None, *, lease_seconds=60, stop_event=None):
+    """Validate before acknowledging. Unknown work is failed explicitly.
+
+    Without an executor, this remains a fail-closed control-plane client and
+    does not run project code.
+    """
+    job_id = job.get('id') if isinstance(job, dict) else None
+    if not job_id: raise ValueError('Claimed job has no identity.')
+    generation = job.get('attempt_generation')
+    if not job_is_supported(job):
+        return client.finish(job_id, 'Unsupported job type or payload; refusing to acknowledge.',
+                             retryable=False, attempt_generation=generation)
+    if executor is None:
+        state = client.acknowledge(job_id, attempt_generation=generation).get('state')
+        if state == 'cancelled': return state
+        # No safe handler is registered. Do not execute payloads.
+        return client.finish(job_id, 'No safe job handler is registered; hosted execution remains disabled.',
+                             retryable=False, attempt_generation=generation)
+    return JobLifecycle(client, job, executor, lease_seconds=lease_seconds,
+                        stop_event=stop_event).run()
+
+
+def poll(stop_event, client=None, executor=None):
+    url = os.environ.get('UAD_API_URL', '').rstrip('/')
+    token = os.environ.get('UAD_WORKER_CREDENTIAL') or os.environ.get('UAD_WORKER_TOKEN', '')
+    if not url or not token: return
+    client = client or QueueClient(url, token, worker_id=os.environ.get('UAD_WORKER_ID') or None)
+    lease = max(15, int(os.environ.get('UAD_JOB_LEASE_SECONDS', '60')))
+    attempt = 0
+    while not stop_event.is_set():
+        try:
+            job = client.claim()
+            attempt = 0
+            if not job:
+                stop_event.wait(2)
+                continue
+            process_job(client, job, executor, lease_seconds=lease, stop_event=stop_event)
+        except LeaseLost:
+            # Do not touch the server again; the queue owns recovery.
+            if not stop_event.is_set(): stop_event.wait(1)
+        except (urllib.error.URLError, TimeoutError, OSError, ProtocolError, ValueError):
+            if not stop_event.is_set():
+                stop_event.wait(backoff_delay(attempt))
+                attempt += 1
+
+
+def run(executor=None):
+    stop_event = threading.Event()
+    def stop(_sig, _frame): stop_event.set()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    poll(stop_event, executor=executor)
+
+
+if __name__ == '__main__':
+    run()

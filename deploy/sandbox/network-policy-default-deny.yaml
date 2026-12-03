@@ -1,0 +1,19 @@
+# Namespace-wide default-deny policy for the sandbox.
+#
+# The API also creates a per-job NetworkPolicy with the same deny posture. This
+# namespace-wide policy covers Jobs that are starting, finished, or otherwise
+# outside the per-job selector.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: uad-sandbox
+  labels:
+    app.kubernetes.io/name: uad-sandbox
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []

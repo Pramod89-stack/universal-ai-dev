@@ -1,0 +1,15 @@
+# Dedicated namespace for hosted sandbox Jobs.
+#
+# The API builds each Job with a fixed executor command, a strong runtime class,
+# a non-root read-only container, no service-account token, and no host mounts.
+# The restricted Pod Security Admission profile is defense in depth.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: uad-sandbox
+  labels:
+    app.kubernetes.io/name: uad-sandbox
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
