@@ -33,8 +33,8 @@ def job(**overrides):
     return value
 
 
-def token(direction='download', *, job_id=JOB, worker_id=WORKER, generation=GEN):
-    return transfer.issue_token(job_id, worker_id, generation, direction)
+def token(direction='download', *, job_id=JOB, worker_id=WORKER, generation=GEN, max_bytes=None):
+    return transfer.issue_token(job_id, worker_id, generation, direction, max_bytes=max_bytes)
 
 
 def snapshot_body(value):
@@ -74,6 +74,11 @@ class WorkerTransferEndpointTests(unittest.TestCase):
                 worker_queue.snapshot(JOB, snapshot_body(value), auth())
             self.assertEqual(raised.exception.status_code, 403)
             self.assertIn('scoped', str(raised.exception.detail).lower())
+
+    def test_snapshot_rejects_non_ascii_tokens_without_server_error(self):
+        with self.assertRaises(HTTPException) as raised:
+            worker_queue.snapshot(JOB, snapshot_body('é' + token()), auth())
+        self.assertEqual(raised.exception.status_code, 403)
 
     def test_snapshot_rejects_a_job_without_a_cloud_project(self):
         with patch.object(worker_queue.jobs, 'worker_job', return_value=job(project_id=None)):
@@ -126,6 +131,14 @@ class WorkerTransferEndpointTests(unittest.TestCase):
                 worker_queue.result(JOB, body, auth())
         self.assertEqual(raised.exception.status_code, 413)
 
+    def test_result_enforces_the_byte_limit_embedded_in_the_upload_token(self):
+        with patch.object(worker_queue.jobs, 'worker_job', return_value=job()):
+            with self.assertRaises(HTTPException) as raised:
+                worker_queue.result(JOB, result_body(token('upload', max_bytes=8),
+                                                     archive=b'too-large'), auth())
+        self.assertEqual(raised.exception.status_code, 413)
+        self.assertIn('size limit', str(raised.exception.detail).lower())
+
     def test_result_rejects_invalid_base64(self):
         with patch.object(worker_queue.jobs, 'worker_job', return_value=job()):
             body = result_body(token('upload'))
@@ -148,6 +161,38 @@ class WorkerTransferEndpointTests(unittest.TestCase):
         self.assertEqual(kwargs['base_archive'], b'base-archive')
         self.assertEqual(kwargs['result_archive'], b'result')
         self.assertEqual(kwargs['base_snapshot_digest'], '0' * 64)
+
+    def test_transfer_endpoint_issues_fresh_scoped_tokens_for_the_active_attempt(self):
+        with patch.object(worker_queue.jobs, 'worker_job', return_value=job()) as authorize:
+            response = worker_queue.transfer_tokens(
+                JOB, worker_queue.TransferInput(worker_id=WORKER, attempt_generation=GEN), auth())
+        authorize.assert_called_once_with(JOB, WORKER, generation=GEN)
+        tokens = response['transfer']
+        download = transfer.verify_token(tokens['snapshot'], job_id=JOB, worker_id=WORKER,
+                                         generation=GEN, direction='download')
+        upload = transfer.verify_token(tokens['result'], job_id=JOB, worker_id=WORKER,
+                                       generation=GEN, direction='upload')
+        self.assertEqual(download['max_bytes'], transfer.MAX_ARCHIVE_BYTES)
+        self.assertEqual(upload['max_bytes'], config.MAX_RESULT_BYTES)
+
+    def test_transfer_endpoint_requires_authentication_and_an_active_lease(self):
+        body = worker_queue.TransferInput(worker_id=WORKER, attempt_generation=GEN)
+        with self.assertRaises(HTTPException) as raised:
+            worker_queue.transfer_tokens(JOB, body, None)
+        self.assertEqual(raised.exception.status_code, 401)
+        with patch.object(worker_queue.jobs, 'worker_job',
+                          side_effect=worker_queue.jobs.JobError('Job lease is no longer valid.')):
+            with self.assertRaises(HTTPException) as raised:
+                worker_queue.transfer_tokens(JOB, body, auth())
+        self.assertEqual(raised.exception.status_code, 409)
+
+    def test_transfer_endpoint_fails_closed_without_a_transfer_secret(self):
+        body = worker_queue.TransferInput(worker_id=WORKER, attempt_generation=GEN)
+        with patch.object(worker_queue.jobs, 'worker_job', return_value=job()), \
+                patch.object(worker_queue.transfer, 'is_transfer_configured', return_value=False):
+            with self.assertRaises(HTTPException) as raised:
+                worker_queue.transfer_tokens(JOB, body, auth())
+        self.assertEqual(raised.exception.status_code, 503)
 
     def test_claim_fails_closed_when_the_production_gate_is_closed(self):
         with patch.object(config, 'IS_PRODUCTION', True), \

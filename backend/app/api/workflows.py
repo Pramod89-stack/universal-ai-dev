@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from .. import workflows, execution, config
+from ..database import connect
 from ..ai import validate_plan, ProviderError
 import json, subprocess, hashlib
 
@@ -25,9 +26,12 @@ def _owner(request):
     return int(user['id'])
 
 @router.get('')
-def list_items(request: Request):
+def list_items(request: Request, cloud_project_id: str | None = None):
     owner_id=_owner(request)
-    items=workflows.list_workflows(owner_id=owner_id)
+    try:
+        items=workflows.list_workflows(owner_id=owner_id, cloud_project_id=cloud_project_id)
+    except workflows.WorkflowError as exc:
+        raise HTTPException(404 if str(exc) == 'Project not found.' else 400, str(exc))
     if owner_id is not None:
         from .. import jobs
         grouped={}
@@ -45,17 +49,18 @@ def create(request: Request, body: CreateInput):
 @router.get('/{workflow_id}')
 def get(workflow_id: int, request: Request = None):
     try:
-        item = workflows.get_workflow(workflow_id, owner_id=_owner(request))
-        if _owner(request) is not None:
+        owner_id = _owner(request)
+        item = workflows.get_workflow(workflow_id, owner_id=owner_id)
+        if owner_id is not None:
             from .. import jobs
-            item['jobs'] = [job for job in jobs.history(_owner(request)) if job['workflow_id'] == workflow_id]
+            item['jobs'] = [job for job in jobs.history(owner_id) if job['workflow_id'] == workflow_id]
         task = next((t for t in item['tasks'] if t['role'] == 'execution'), None)
         if task:
             current = execution.get_task(task['id'])
             result = {'successful':'completed','failed':'failed','cancelled':'cancelled'}.get(current['status'])
             if item['status'] == 'running' and result:
-                workflows.transition(workflow_id, result)
-                item = workflows.get_workflow(workflow_id)
+                workflows.transition(workflow_id, result, owner_id=owner_id)
+                item = workflows.get_workflow(workflow_id, owner_id=owner_id)
             item['execution'] = {key: current.get(key) for key in ('id','status','output','stderr','error','exit_code','duration_seconds','started_at','finished_at')}
             if result:
                 changes = current.get('changes', [])
@@ -69,6 +74,8 @@ def get(workflow_id: int, request: Request = None):
         return {'workflow': item}
     except workflows.WorkflowError as exc:
         raise HTTPException(404, str(exc))
+    except execution.ProjectError as exc:
+        raise HTTPException(409, str(exc))
 
 def _transition(workflow_id, target, *, owner_id=None, **kwargs):
     try:
@@ -79,20 +86,29 @@ def _transition(workflow_id, target, *, owner_id=None, **kwargs):
 
 @router.post('/{workflow_id}/plan')
 def plan(workflow_id: int, body: PlanInput, request: Request = None):
+    owner_id = _owner(request)
     try:
-        item = workflows.get_workflow(workflow_id, owner_id=_owner(request))
-        checked = validate_plan(body.plan, item['plan'].get('provider') if item['plan'] else None, item['plan'].get('model') if item['plan'] else None)
-        return _transition(workflow_id, 'planned', owner_id=_owner(request), plan=checked.as_dict())
-    except ProviderError as exc: raise HTTPException(400, str(exc))
+        item = workflows.get_workflow(workflow_id, owner_id=owner_id)
+        existing = item.get('plan') or {}
+        checked = validate_plan(body.plan, existing.get('provider'), existing.get('model'))
+    except workflows.WorkflowError as exc:
+        raise HTTPException(404 if str(exc) == 'Workflow not found.' else 409, str(exc))
+    except ProviderError as exc:
+        raise HTTPException(400, str(exc))
+    return _transition(workflow_id, 'planned', owner_id=owner_id, plan=checked.as_dict())
 
 @router.post('/{workflow_id}/revise-plan')
 def revise_plan(workflow_id: int, body: PlanInput, request: Request = None):
+    owner_id = _owner(request)
     try:
-        item = workflows.get_workflow(workflow_id, owner_id=_owner(request))
-        checked = validate_plan(body.plan, item['plan'].get('provider'), item['plan'].get('model'))
-        return {'workflow': workflows.transition(workflow_id, 'planned', plan=checked.as_dict(), owner_id=_owner(request))}
-    except workflows.WorkflowError as exc: raise HTTPException(409, str(exc))
-    except ProviderError as exc: raise HTTPException(400, str(exc))
+        item = workflows.get_workflow(workflow_id, owner_id=owner_id)
+        existing = item.get('plan') or {}
+        checked = validate_plan(body.plan, existing.get('provider'), existing.get('model'))
+    except workflows.WorkflowError as exc:
+        raise HTTPException(404 if str(exc) == 'Workflow not found.' else 409, str(exc))
+    except ProviderError as exc:
+        raise HTTPException(400, str(exc))
+    return _transition(workflow_id, 'planned', owner_id=owner_id, plan=checked.as_dict())
 
 @router.post('/{workflow_id}/approve-plan')
 def approve_plan(workflow_id: int, body: ApprovalInput, request: Request = None):
@@ -105,24 +121,32 @@ def approve_execution(workflow_id: int, body: ApprovalInput, request: Request = 
     owner_id=_owner(request)
     approver=(getattr(request.state,'user',{}).get('username') if owner_id is not None else body.approver)
     if owner_id is not None:
-        try:
-            existing=workflows.get_workflow(workflow_id,owner_id=owner_id)
-            result={'workflow':existing} if existing['status']=='execution_approved' else _transition(workflow_id,'execution_approved',approver=approver,owner_id=owner_id)
-        except workflows.WorkflowError as exc:
-            raise HTTPException(404,str(exc))
         from .. import jobs
-        wf = result['workflow']
+        # Check queue availability before opening the workflow mutation. On an
+        # unsupported queue backend this leaves workflow/approval/job rows intact.
         try:
-            job = jobs.submit(owner_id, wf.get('cloud_project_id'), workflow_id, {'operation':'approved_workflow_review'}, job_type='approved_workflow')
-            result['job'] = job
-        except Exception as exc:
-            # Unique submission means the earlier approval already queued this workflow.
-            if 'unique' in str(exc).lower() or 'duplicate key' in str(exc).lower():
-                result['job'] = next((item for item in jobs.history(owner_id) if item.get('dedupe_key') == f'workflow:{workflow_id}'), None)
-                if result['job']: return result
-            if isinstance(exc,jobs.JobError): raise HTTPException(409,str(exc))
+            jobs.require_queue()
+        except jobs.JobQueueUnavailable as exc:
+            raise HTTPException(503, str(exc))
+        try:
+            with connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                workflow = workflows.lock_workflow(db, workflow_id, owner_id=owner_id)
+                if workflow['status'] != 'execution_approved':
+                    workflow = workflows.transition_in_db(db, workflow_id, 'execution_approved', approver=approver, owner_id=owner_id)
+                job = jobs.submit_in_db(db, owner_id, workflow.get('cloud_project_id'), workflow_id,
+                    {'operation':'approved_workflow_review'}, job_type='approved_workflow')
+                return {'workflow': workflow, 'job': job}
+        except workflows.WorkflowError as exc:
+            raise HTTPException(404 if str(exc) == 'Workflow not found.' else 409, str(exc))
+        except jobs.JobQueueUnavailable as exc:
+            raise HTTPException(503, str(exc))
+        except jobs.JobError as exc:
+            raise HTTPException(409, str(exc))
+        except Exception:
+            # Transaction rollback removed any transition/approval from this
+            # request; a caller may retry once the queue is reachable again.
             raise HTTPException(503, 'Could not queue approved workflow.')
-        return result
     return _transition(workflow_id, 'execution_approved', approver=approver, owner_id=owner_id)
 
 @router.post('/{workflow_id}/start')
@@ -133,21 +157,22 @@ def start(workflow_id: int):
 def execute(workflow_id: int, request: Request = None):
     if __import__('app.config', fromlist=['IS_PRODUCTION']).IS_PRODUCTION:
         raise HTTPException(503, 'Hosted execution is disabled: no verified isolated worker is configured.')
+    owner_id = _owner(request)
     try:
-        item = workflows.get_workflow(workflow_id, owner_id=_owner(request))
+        item = workflows.get_workflow(workflow_id, owner_id=owner_id)
         if not item.get('project_id'): raise workflows.WorkflowError('Select a registered project before execution.')
         plan_json = json.dumps(item['plan'], ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         if len(plan_json) > 3500: raise workflows.WorkflowError('Approved plan is too large for the Codex runner.')
         folder = execution._project(item['project_id'])[1]
         before = subprocess.run(['git','status','--porcelain'],cwd=folder,capture_output=True,text=True,timeout=5).stdout
-        started = workflows.authorize_execution(workflow_id, owner_id=_owner(request))
+        started = workflows.authorize_execution(workflow_id, owner_id=owner_id)
         description = ('Implement only this approved plan. Do not add unrelated changes. The approved JSON plan is:\n' + plan_json)
         task = execution.submit_task(description, item['project_id'], approved_paths=item['plan'].get('proposed_files', []))
-        workflows.associate_task(workflow_id, task['id'], 'execution', before)
-        return {'workflow': workflows.get_workflow(workflow_id), 'task': task, 'baseline': before}
+        workflows.associate_task(workflow_id, task['id'], 'execution', before, owner_id=owner_id)
+        return {'workflow': workflows.get_workflow(workflow_id, owner_id=owner_id), 'task': task, 'baseline': before}
     except workflows.WorkflowError as exc: raise HTTPException(409, str(exc))
     except Exception as exc:
-        try: workflows.transition(workflow_id, 'failed')
+        try: workflows.transition(workflow_id, 'failed', owner_id=owner_id)
         except Exception: pass
         raise HTTPException(503, f'Could not start approved execution: {type(exc).__name__}.')
 
@@ -159,7 +184,7 @@ def cancel_execution(workflow_id: int, request: Request = None):
         if owner_id is not None:
             if item['status'] in workflows.TERMINAL: raise workflows.WorkflowError('Workflow is already finished.')
             from .. import jobs
-            active=next((job for job in jobs.history(owner_id) if job['workflow_id']==workflow_id and job['state'] in ('queued','claimed','running')),None)
+            active=jobs.active_for_workflow(owner_id,workflow_id)
             if active:
                 cancelled=jobs.cancel(active['id'],owner_id)
                 return {'workflow':workflows.get_workflow(workflow_id,owner_id=owner_id),'job':cancelled}
@@ -167,7 +192,7 @@ def cancel_execution(workflow_id: int, request: Request = None):
         task = next((t for t in item['tasks'] if t['role'] == 'execution'), None)
         if not task: raise workflows.WorkflowError('No execution task is attached.')
         execution.cancel_task(task['id'])
-        return {'workflow': workflows.get_workflow(workflow_id)}
+        return {'workflow': workflows.get_workflow(workflow_id, owner_id=owner_id)}
     except workflows.WorkflowError as exc: raise HTTPException(409, str(exc))
     except Exception as exc: raise HTTPException(409, str(exc))
 
@@ -185,11 +210,12 @@ def apply_changes(workflow_id: int, body: ApplyInput, request: Request = None):
         raise HTTPException(503, 'Hosted execution and change application are disabled until an isolated worker and cloud diff adapter are available.')
     if not body.reviewed: raise HTTPException(400, 'Review every listed change and confirm before applying.')
     try:
-        item = workflows.get_workflow(workflow_id)
+        owner_id = _owner(request)
+        item = workflows.get_workflow(workflow_id, owner_id=owner_id)
         task = next((t for t in item['tasks'] if t['role'] == 'execution'), None)
         if not task: raise workflows.WorkflowError('No execution task is attached.')
         result = execution.apply_review(task['id'], body.review_hash)
-        return {'workflow': get(workflow_id)['workflow'], **result}
+        return {'workflow': get(workflow_id, request)['workflow'], **result}
     except (workflows.WorkflowError, execution.ProjectError) as exc: raise HTTPException(409, str(exc))
 
 @router.post('/{workflow_id}/finish/{result}')

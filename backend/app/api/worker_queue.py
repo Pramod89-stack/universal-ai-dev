@@ -70,6 +70,9 @@ class WorkerInput(BaseModel): worker_id:str
 class AckInput(BaseModel):
     worker_id:str
     attempt_generation:int|None=Field(default=None,ge=0)
+class TransferInput(BaseModel):
+    worker_id:str
+    attempt_generation:int=Field(ge=0)
 class FinishInput(BaseModel):
     worker_id:str
     attempt_generation:int|None=Field(default=None,ge=0)
@@ -115,6 +118,24 @@ def claim(body:WorkerInput,authorization:str|None=Header(default=None)):
     except jobs.JobError as exc:raise HTTPException(503,str(exc))
 
 
+@router.post('/{job_id}/transfer')
+def transfer_tokens(job_id:str,body:TransferInput,authorization:str|None=Header(default=None)):
+    """Issue fresh short-lived transfer tokens for the active attempt.
+
+    Claim responses already carry initial tokens, but they intentionally expire
+    quickly. A job that runs longer than the token lifetime must be able to
+    refresh its snapshot/result authorization without extending its lease or
+    receiving storage credentials.
+    """
+    worker_id=_authenticated_worker(authorization, body.worker_id)
+    try:
+        job=jobs.worker_job(job_id,worker_id,generation=body.attempt_generation)
+        tokens=_transfer_tokens(job)
+        if tokens is None: raise HTTPException(503,'Transfer authorization is not configured.')
+        return {'transfer':tokens}
+    except jobs.JobError as exc: raise HTTPException(409,str(exc))
+
+
 @router.post('/{job_id}/snapshot')
 def snapshot(job_id:str,body:SnapshotInput,authorization:str|None=Header(default=None)):
     worker_id=_authenticated_worker(authorization, body.worker_id)
@@ -140,14 +161,15 @@ def snapshot(job_id:str,body:SnapshotInput,authorization:str|None=Header(default
 def result(job_id:str,body:ResultInput,authorization:str|None=Header(default=None)):
     worker_id=_authenticated_worker(authorization, body.worker_id)
     try:
-        transfer.verify_token(body.transfer_token,job_id=job_id,worker_id=worker_id,
-                              generation=body.attempt_generation,direction='upload')
+        token=transfer.verify_token(body.transfer_token,job_id=job_id,worker_id=worker_id,
+                                    generation=body.attempt_generation,direction='upload')
+        limit=min(int(token['max_bytes']),config.MAX_RESULT_BYTES)
         job=jobs.worker_job(job_id,worker_id,generation=body.attempt_generation)
-        if len(body.result_archive_base64)>((config.MAX_RESULT_BYTES*4)//3)+16:
+        if len(body.result_archive_base64)>((limit*4)//3)+16:
             raise HTTPException(413,'Result archive exceeds the size limit.')
         try: archive=base64.b64decode(body.result_archive_base64,validate=True)
         except (TypeError,ValueError): raise HTTPException(400,'Result archive is not valid base64.')
-        if len(archive)>config.MAX_RESULT_BYTES: raise HTTPException(413,'Result archive exceeds the size limit.')
+        if len(archive)>limit: raise HTTPException(413,'Result archive exceeds the size limit.')
         base_key=artifacts.artifact_key(int(job['owner_id']),job_id,body.attempt_generation,'snapshot')
         base=artifacts.get_artifact_store().get(base_key)
         if base is None: raise HTTPException(409,'A base snapshot must be issued before a result is uploaded.')

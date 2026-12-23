@@ -28,8 +28,11 @@ all credentials outside Git.
 
 1. Apply `postgres/least-privilege.sql` as a cluster administrator, then set the
    role password through the secret manager.
-2. Run `PYTHONPATH=backend python scripts/verify_migrations.py --database postgresql`
-   and expect schema version 12.
+2. Start the API once with hosted execution still disabled so additive schema
+   initialization runs, then run
+   `PYTHONPATH=backend python scripts/verify_migrations.py --database postgresql`
+   (read-only; it never creates or migrates the database) and expect schema
+   version 13. Stop the instance if you are only preparing the schema.
 3. Install the strong runtime, then apply the namespace and RuntimeClass.
 4. Apply the default-deny NetworkPolicy.
 5. Deploy the API with hosted execution still disabled and verify `/api/ready`.

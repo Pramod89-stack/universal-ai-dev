@@ -139,6 +139,29 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(HTTPException): api.execute(self.workflow['id'])
         with self.assertRaises(HTTPException): api.plan(self.workflow['id'], PlanInput(plan={'goal':'bad'}))
 
+    def test_revise_plan_accepts_a_draft_before_any_plan_exists(self):
+        from app.api import workflows as api
+        from app.api.workflows import PlanInput
+        plan={'goal':'Draft revision','assumptions':[],'proposed_files':['README.md'],
+              'implementation_steps':['Edit the README'],'risks':[],'suggested_tests':[],
+              'provider':'mock','model':'test'}
+        result=api.revise_plan(self.workflow['id'],PlanInput(plan=plan))
+        self.assertEqual(result['workflow']['status'],'planned')
+        self.assertEqual(result['workflow']['plan']['goal'],'Draft revision')
+
+    def test_plan_endpoints_return_not_found_instead_of_server_errors(self):
+        from app.api import workflows as api
+        from app.api.workflows import PlanInput
+        from fastapi import HTTPException
+        plan={'goal':'Missing workflow','assumptions':[],'proposed_files':[],
+              'implementation_steps':[],'risks':[],'suggested_tests':[],
+              'provider':'mock','model':'test'}
+        for endpoint in (api.plan,api.revise_plan):
+            with self.subTest(endpoint=endpoint.__name__):
+                with self.assertRaises(HTTPException) as raised:
+                    endpoint(999999,PlanInput(plan=plan))
+                self.assertEqual(raised.exception.status_code,404)
+
     def test_unapproved_and_duplicate_execution_are_rejected(self):
         from app.workflows import authorize_execution, transition, WorkflowError
         with self.assertRaisesRegex(WorkflowError, 'approval'):
@@ -194,6 +217,59 @@ class WorkflowTests(unittest.TestCase):
         result = associate_task(self.workflow['id'], task['id'])
         self.assertEqual(result['tasks'][0]['id'], task['id'])
         with self.assertRaises(WorkflowError): associate_task(self.workflow['id'], task['id'])
+
+    def test_postgres_duplicate_key_association_is_mapped_to_workflow_error(self):
+        from contextlib import contextmanager
+        from app import workflows as workflow_service
+        from app.tasks import record_task
+        task = record_task('execution', kind='codex')
+        original_connect = workflow_service.connect
+
+        @contextmanager
+        def duplicate_key_connect():
+            with original_connect() as db:
+                class _Proxy:
+                    def execute(self, sql, params=()):
+                        if 'INSERT INTO workflow_tasks' in sql:
+                            raise RuntimeError(
+                                'duplicate key value violates unique constraint "workflow_tasks_pkey"')
+                        return db.execute(sql, params)
+
+                    def __getattr__(self, name):
+                        return getattr(db, name)
+
+                yield _Proxy()
+
+        with patch.object(workflow_service, 'connect', duplicate_key_connect):
+            with self.assertRaisesRegex(workflow_service.WorkflowError, 'already associated'):
+                workflow_service.associate_task(self.workflow['id'], task['id'])
+
+    def test_non_codex_execution_task_returns_conflict_instead_of_server_error(self):
+        from app.api.workflows import get
+        from app.tasks import record_task
+        from app.workflows import associate_task
+        from fastapi import HTTPException
+        task = record_task('note', kind='note')
+        associate_task(self.workflow['id'], task['id'])
+        with self.assertRaises(HTTPException) as result:
+            get(self.workflow['id'])
+        self.assertEqual(result.exception.status_code, 409)
+
+    def test_apply_returns_enriched_workflow_without_missing_request(self):
+        from app import config, execution
+        from app.api import workflows as workflows_api
+        from app.api.workflows import ApplyInput
+        from app.tasks import record_task
+        from app.workflows import associate_task
+        task = record_task('execution', kind='codex')
+        associate_task(self.workflow['id'], task['id'])
+        with patch.object(execution, 'apply_review', return_value={'applied': True}), \
+                patch.object(config, 'EMERGENCY_STOP', False):
+            result = workflows_api.apply_changes(
+                self.workflow['id'], ApplyInput(review_hash='a'*64, reviewed=True))
+        self.assertTrue(result['applied'])
+        self.assertEqual(result['workflow']['id'], self.workflow['id'])
+        self.assertEqual(result['workflow']['tasks'][0]['id'], task['id'])
 
 if __name__ == '__main__': unittest.main()
 
@@ -306,6 +382,34 @@ class OwnerScopedWorkflowTests(unittest.TestCase):
             approval=db.execute('SELECT owner_id,plan_hash FROM workflow_approvals WHERE workflow_id=?',(self.workflow['id'],)).fetchone()
         self.assertEqual(approval['owner_id'],self.owner_id)
         self.assertEqual(approval['plan_hash'],item['plan_hash'])
+    def test_hosted_listing_can_be_scoped_to_one_owned_project(self):
+        second=self.cloud_projects.create(self.owner_id,'second project')
+        second_workflow=self.workflows.create_workflow('Second change',owner_id=self.owner_id,cloud_project_id=second['id'])
+        scoped=self.workflows.list_workflows(owner_id=self.owner_id,cloud_project_id=self.project['id'])
+        self.assertEqual([item['id'] for item in scoped],[self.workflow['id']])
+        self.assertNotIn(second_workflow['id'],[item['id'] for item in scoped])
+        with self.assertRaisesRegex(self.workflows.WorkflowError,'Project not found'):
+            self.workflows.list_workflows(owner_id=self.other_id,cloud_project_id=self.project['id'])
+        with self.assertRaisesRegex(self.workflows.WorkflowError,'Project not found'):
+            self.workflows.list_workflows(owner_id=self.owner_id,cloud_project_id='f'*32)
+
+    def test_list_endpoint_rejects_unowned_or_local_cloud_project_filters(self):
+        from app import config
+        from app.api.workflows import list_items
+        from fastapi import HTTPException
+        from unittest.mock import patch
+        class Req: state=type('State',(),{'user':{'id':self.owner_id}})()
+        with patch.object(config,'IS_PRODUCTION',True):
+            result=list_items(Req(),cloud_project_id=self.project['id'])
+            self.assertEqual([item['id'] for item in result['workflows']],[self.workflow['id']])
+            with self.assertRaises(HTTPException) as wrong_owner:
+                list_items(type('Req',(),{'state':type('State',(),{'user':{'id':self.other_id}})()})(),cloud_project_id=self.project['id'])
+        self.assertEqual(wrong_owner.exception.status_code,404)
+        with patch.object(config,'IS_PRODUCTION',False):
+            with self.assertRaises(HTTPException) as local_filter:
+                list_items(None,cloud_project_id=self.project['id'])
+        self.assertEqual(local_filter.exception.status_code,400)
+
     def test_workflow_endpoint_returns_not_found_for_wrong_owner(self):
         from app.api.workflows import get
         from fastapi import HTTPException
@@ -316,3 +420,51 @@ class OwnerScopedWorkflowTests(unittest.TestCase):
         with patch.object(config,'IS_PRODUCTION',True):
             with self.assertRaises(HTTPException) as result: get(self.workflow['id'],Req())
         self.assertEqual(result.exception.status_code,404)
+
+    def test_hosted_cancel_uses_direct_active_job_lookup_beyond_history_limit(self):
+        from app import config, jobs
+        from app.api import workflows as api
+
+        class State:
+            user = {'id': self.owner_id}
+
+        class Request:
+            state = State()
+
+        active = {'id': 'job-active', 'workflow_id': self.workflow['id'], 'state': 'running'}
+        cancelled = {**active, 'state': 'cancelled', 'cancel_requested': True}
+        with patch.object(config, 'IS_PRODUCTION', True), \
+                patch.object(jobs, 'active_for_workflow', return_value=active) as lookup, \
+                patch.object(jobs, 'cancel', return_value=cancelled) as cancel_job, \
+                patch.object(jobs, 'history', side_effect=AssertionError('history must not be used')):
+            result = api.cancel_execution(self.workflow['id'], Request())
+        lookup.assert_called_once_with(self.owner_id, self.workflow['id'])
+        cancel_job.assert_called_once_with('job-active', self.owner_id)
+        self.assertEqual(result['job']['state'], 'cancelled')
+
+    def test_owner_running_workflow_records_terminal_state(self):
+        from app import config, execution
+        from app.api.workflows import get
+        from unittest.mock import patch
+        from fastapi import HTTPException
+        plan={'goal':'Do a safe change','assumptions':[],'proposed_files':['README.md'],'implementation_steps':['Edit README'],'risks':[],'suggested_tests':[],'provider':'mock','model':'test'}
+        self.workflows.transition(self.workflow['id'],'planned',plan=plan,owner_id=self.owner_id)
+        self.workflows.transition(self.workflow['id'],'plan_approved',owner_id=self.owner_id)
+        self.workflows.transition(self.workflow['id'],'execution_approved',owner_id=self.owner_id)
+        self.workflows.transition(self.workflow['id'],'running',owner_id=self.owner_id)
+        with self.database.connect() as db:
+            task_id=db.execute("INSERT INTO tasks(title,kind,status,owner_id) VALUES('execution','codex','successful',?)",(self.owner_id,)).lastrowid
+        self.workflows.associate_task(self.workflow['id'],task_id,'execution',owner_id=self.owner_id)
+        current={'id':task_id,'status':'successful','output':'','stderr':'','error':'','exit_code':0,
+                 'duration_seconds':1.0,'started_at':'now','finished_at':'now','changes':[]}
+        class State: user={'id':self.owner_id}
+        class Req: state=State()
+        with patch.object(config,'IS_PRODUCTION',True), patch.object(execution,'get_task',return_value=current):
+            result=get(self.workflow['id'],Req())
+        self.assertEqual(result['workflow']['status'],'completed')
+        self.assertTrue(result['workflow']['finished_at'])
+        self.assertEqual(self.workflows.get_workflow(self.workflow['id'],owner_id=self.owner_id)['status'],'completed')
+        with self.assertRaises(HTTPException) as wrong_owner:
+            with patch.object(config,'IS_PRODUCTION',True):
+                get(self.workflow['id'],type('Req',(),{'state':type('State',(),{'user':{'id':self.other_id}})()})())
+        self.assertEqual(wrong_owner.exception.status_code,404)

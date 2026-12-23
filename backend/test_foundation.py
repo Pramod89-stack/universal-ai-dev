@@ -45,5 +45,65 @@ class BackendTests(unittest.TestCase):
  def test_ai_provider_is_explicitly_unconfigured(self):
   from app.ai import UnconfiguredProvider
   with self.assertRaisesRegex(RuntimeError, 'No AI provider'): UnconfiguredProvider().plan('hello')
+ def test_migration_verifier_accepts_the_current_schema(self):
+  import json, subprocess, sys
+  from app import database
+  root = Path(__file__).resolve().parents[1]
+  result = subprocess.run(
+   [sys.executable, str(root / 'scripts' / 'verify_migrations.py'), '--database', 'sqlite', '--sqlite-path', str(database.DB_PATH)],
+   cwd=root, env={**os.environ, 'PYTHONPATH': str(root / 'backend')}, capture_output=True, text=True)
+  self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+  payload = json.loads(result.stdout)
+  self.assertEqual(payload['version'], database.LATEST_SCHEMA_VERSION)
+  self.assertEqual(payload['latest_supported'], database.LATEST_SCHEMA_VERSION)
+ def test_migration_verifier_explicit_sqlite_ignores_mismatched_postgres_environment(self):
+  import json, subprocess, sys
+  from app import database
+  root = Path(__file__).resolve().parents[1]
+  env = {**os.environ, 'PYTHONPATH': str(root / 'backend'), 'UAD_DATABASE_BACKEND': 'postgresql'}
+  env.pop('DATABASE_URL', None)
+  result = subprocess.run(
+   [sys.executable, str(root / 'scripts' / 'verify_migrations.py'), '--database', 'sqlite', '--sqlite-path', str(database.DB_PATH)],
+   cwd=root, env=env, capture_output=True, text=True)
+  self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+  payload = json.loads(result.stdout)
+  self.assertEqual(payload['backend'], 'sqlite')
+  self.assertEqual(payload['version'], database.LATEST_SCHEMA_VERSION)
+  self.assertEqual(payload['latest_supported'], database.LATEST_SCHEMA_VERSION)
+ def test_migration_verifier_does_not_create_a_missing_database(self):
+  import json, subprocess, sys
+  root = Path(__file__).resolve().parents[1]
+  missing = Path(self.temp.name) / 'missing.sqlite3'
+  env = {**os.environ, 'PYTHONPATH': str(root / 'backend')}
+  result = subprocess.run(
+   [sys.executable, str(root / 'scripts' / 'verify_migrations.py'), '--database', 'sqlite', '--sqlite-path', str(missing)],
+   cwd=root, env=env, capture_output=True, text=True)
+  self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+  payload = json.loads(result.stdout)
+  self.assertEqual(payload['backend'], 'sqlite')
+  self.assertIn('error', payload)
+  self.assertFalse(missing.exists())
+ def test_migration_verifier_does_not_migrate_or_modify_an_old_schema(self):
+  import json, sqlite3, subprocess, sys
+  root = Path(__file__).resolve().parents[1]
+  legacy = Path(self.temp.name) / 'legacy.sqlite3'
+  db = sqlite3.connect(legacy)
+  try:
+   db.execute('CREATE TABLE sentinel (value TEXT NOT NULL)')
+   db.execute("INSERT INTO sentinel VALUES ('keep')")
+   db.execute('PRAGMA user_version=1')
+   db.commit()
+  finally:
+   db.close()
+  before = legacy.read_bytes()
+  env = {**os.environ, 'PYTHONPATH': str(root / 'backend')}
+  result = subprocess.run(
+   [sys.executable, str(root / 'scripts' / 'verify_migrations.py'), '--database', 'sqlite', '--sqlite-path', str(legacy)],
+   cwd=root, env=env, capture_output=True, text=True)
+  self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+  payload = json.loads(result.stdout)
+  self.assertEqual(payload['version'], 1)
+  self.assertEqual(payload['tables'], ['sentinel'])
+  self.assertEqual(legacy.read_bytes(), before)
 
 if __name__ == '__main__': unittest.main()

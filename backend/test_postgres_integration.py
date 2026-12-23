@@ -86,19 +86,75 @@ class PostgreSQLIntegration(unittest.TestCase):
         self.assertEqual(result['state'],'cancelled')
         self.assertEqual(jobs.get(item['id'],owner)['state'],'cancelled')
     def test_heartbeat_finish_and_workflow_completion(self):
-        from app import jobs
+        from app import config, jobs
         owner,project,workflow=self._workflow()
         item=self._submit(owner,project,workflow)
-        self.assertEqual(jobs.claim('worker-heartbeat')['id'],item['id'])
-        self.assertEqual(jobs.acknowledge(item['id'],'worker-heartbeat'),'running')
-        self.assertTrue(jobs.heartbeat(item['id'],'worker-heartbeat')['valid'])
-        self.assertEqual(jobs.finish(item['id'],'worker-heartbeat'),'completed')
+        claimed=jobs.claim('worker-heartbeat')
+        self.assertEqual(claimed['id'],item['id'])
+        generation=claimed['attempt_generation']
+        self.assertEqual(jobs.acknowledge(item['id'],'worker-heartbeat',generation=generation,
+                                          require_generation=True),'running')
+        heartbeat=jobs.heartbeat(item['id'],'worker-heartbeat',generation=generation,
+                                 require_generation=True)
+        self.assertTrue(heartbeat['valid'])
+        self.assertRegex(heartbeat['lease_expires_at'],r'^\d{4}-')
+        self.assertGreater(heartbeat['lease_remaining_seconds'],0)
+        self.assertLessEqual(heartbeat['lease_remaining_seconds'],config.JOB_LEASE_SECONDS)
+        self.assertEqual(heartbeat['deadline_at'],claimed['deadline_at'])
+        self.assertEqual(jobs.finish(item['id'],'worker-heartbeat',generation=generation,
+                                     require_generation=True),'completed')
         completed=jobs.get(item['id'],owner)
         self.assertEqual(completed['state'],'completed')
         self.assertEqual(completed['error_info'],'')
         with self.pg.connect() as db:
             self.assertEqual(db.execute('SELECT status FROM workflows WHERE id=?',(workflow,)).fetchone()['status'],'completed')
             self.assertIsNone(db.execute('SELECT active_job_id FROM workers WHERE worker_id=?',('worker-heartbeat',)).fetchone()['active_job_id'])
+    def test_duplicate_acknowledgement_is_idempotent(self):
+        from app import jobs
+        owner,project,workflow=self._workflow()
+        item=self._submit(owner,project,workflow)
+        claimed=jobs.claim('worker-ack-retry')
+        generation=claimed['attempt_generation']
+        self.assertEqual(jobs.acknowledge(item['id'],'worker-ack-retry',generation=generation,
+                                          require_generation=True),'running')
+        first=jobs.get(item['id'],owner)
+        # The lost response to the first acknowledgement must be safe to retry.
+        self.assertEqual(jobs.acknowledge(item['id'],'worker-ack-retry',generation=generation,
+                                          require_generation=True),'running')
+        second=jobs.get(item['id'],owner)
+        self.assertEqual(second['state'],'running')
+        self.assertEqual(second['started_at'],first['started_at'])
+        self.assertEqual(second['attempt_generation'],generation)
+        with self.pg.connect() as db:
+            self.assertEqual(db.execute('SELECT active_job_id FROM workers WHERE worker_id=?',
+                                        ('worker-ack-retry',)).fetchone()['active_job_id'],item['id'])
+        self.assertEqual(jobs.finish(item['id'],'worker-ack-retry',generation=generation,
+                                     require_generation=True),'completed')
+    def test_worker_job_fences_generation_and_expired_lease(self):
+        from datetime import datetime,timezone
+        from app import jobs
+        owner,project,workflow=self._workflow()
+        item=self._submit(owner,project,workflow,max_attempts=2)
+        claimed=jobs.claim('worker-transfer')
+        generation=claimed['attempt_generation']
+        jobs.acknowledge(item['id'],'worker-transfer',generation=generation,require_generation=True)
+        self.assertEqual(jobs.worker_job(item['id'],'worker-transfer',generation=generation)['id'],
+                         item['id'])
+        with self.assertRaisesRegex(jobs.JobError,'Stale worker attempt'):
+            jobs.worker_job(item['id'],'worker-transfer',generation=generation+1)
+        with self.assertRaisesRegex(jobs.JobError,'lease'):
+            jobs.worker_job(item['id'],'worker-other',generation=generation)
+        with self.pg.connect() as db:
+            db.execute('UPDATE jobs SET lease_expires_at=? WHERE id=?',
+                       (datetime.now(timezone.utc),item['id']))
+        with self.assertRaisesRegex(jobs.JobError,'lease'):
+            jobs.worker_job(item['id'],'worker-transfer',generation=generation)
+        recovered=jobs.get(item['id'],owner)
+        self.assertEqual(recovered['state'],'queued')
+        self.assertEqual(recovered['error_info'],'Worker lease expired.')
+        with self.pg.connect() as db:
+            self.assertIsNone(db.execute('SELECT active_job_id FROM workers WHERE worker_id=?',
+                                         ('worker-transfer',)).fetchone()['active_job_id'])
     def test_acknowledged_cancellation_releases_worker(self):
         from app import jobs
         owner,project,workflow=self._workflow()
@@ -167,3 +223,61 @@ class PostgreSQLIntegration(unittest.TestCase):
         with self.assertRaises(jobs.JobError): jobs.acknowledge(job_id,'worker-unknown')
         self.assertEqual(jobs.finish(job_id,'worker-unknown',error='Unsupported job type.',retryable=False),'failed')
         self.assertEqual(jobs.get(job_id,owner)['state'],'failed')
+
+    def _plan_approved_workflow(self):
+        import hashlib, json, uuid
+        from datetime import datetime, timezone
+        now=datetime.now(timezone.utc); stamp=now.isoformat(); cloud_id=uuid.uuid4().hex
+        plan={'goal':'approval atomicity integration test'}
+        plan_json=json.dumps(plan,separators=(',',':'))
+        digest=hashlib.sha256(json.dumps(plan,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        with self.pg.connect() as db:
+            user_id=db.execute('INSERT INTO users(username,password_hash,created_at) VALUES(?,?,?)',(f'pg-approve-{uuid.uuid4().hex}','test-hash',stamp)).lastrowid
+            db.execute('INSERT INTO cloud_projects(id,owner_id,name,created_at,updated_at) VALUES(?,?,?,?,?)',(cloud_id,user_id,'approval integration',stamp,stamp))
+            workflow_id=db.execute("INSERT INTO workflows(request,status,created_at,updated_at,owner_id,cloud_project_id,plan_json,plan_hash,plan_approval_expires_at) VALUES(?,'plan_approved',?,?,?,?,?,?,?)",('approval integration test',stamp,stamp,user_id,cloud_id,plan_json,digest,stamp)).lastrowid
+            db.execute("INSERT INTO workflow_approvals(workflow_id,approval_type,approver,approved_at,plan_hash,owner_id) VALUES(?,'plan','integration',?,?,?)",(workflow_id,stamp,digest,user_id))
+        return user_id,cloud_id,workflow_id
+
+    def test_concurrent_owner_approval_creates_one_job_and_approval(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from app import config
+        from app.api import workflows as api
+        from app.api.workflows import ApprovalInput
+        owner,project,workflow=self._plan_approved_workflow()
+        class State: user={'id':owner,'username':'pg-owner'}
+        class Request: state=State()
+        def approve(_):
+            try:
+                return ('ok', api.approve_execution(workflow,ApprovalInput(),Request()))
+            except Exception as exc:
+                return ('error',type(exc).__name__,str(exc))
+        with patch.object(config,'IS_PRODUCTION',True):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results=list(pool.map(approve,range(2)))
+        self.assertEqual([r[0] for r in results],['ok','ok'],results)
+        self.assertEqual(results[0][1]['job']['id'],results[1][1]['job']['id'])
+        with self.pg.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) AS n FROM jobs WHERE workflow_id=?',(workflow,)).fetchone()['n'],1)
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM workflow_approvals WHERE workflow_id=? AND approval_type='execution'",(workflow,)).fetchone()['n'],1)
+            self.assertEqual(db.execute('SELECT status FROM workflows WHERE id=?',(workflow,)).fetchone()['status'],'execution_approved')
+
+    def test_owner_approval_rolls_back_transition_when_queue_submission_fails(self):
+        from unittest.mock import patch
+        from app import config, jobs
+        from app.api import workflows as api
+        from app.api.workflows import ApprovalInput
+        owner,project,workflow=self._plan_approved_workflow()
+        class State: user={'id':owner,'username':'pg-owner'}
+        class Request: state=State()
+        with patch.object(config,'IS_PRODUCTION',True), \
+                patch.object(jobs,'submit_in_db',side_effect=RuntimeError('injected queue failure')):
+            with self.assertRaises(Exception) as raised:
+                api.approve_execution(workflow,ApprovalInput(),Request())
+        self.assertEqual(getattr(raised.exception,'status_code',None),503)
+        with self.pg.connect() as db:
+            row=db.execute('SELECT status,execution_approved_at FROM workflows WHERE id=?',(workflow,)).fetchone()
+            self.assertEqual(row['status'],'plan_approved')
+            self.assertIsNone(row['execution_approved_at'])
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM workflow_approvals WHERE workflow_id=? AND approval_type='execution'",(workflow,)).fetchone()['n'],0)
+            self.assertEqual(db.execute('SELECT COUNT(*) AS n FROM jobs WHERE workflow_id=?',(workflow,)).fetchone()['n'],0)

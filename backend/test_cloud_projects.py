@@ -44,6 +44,16 @@ class CloudProjectTests(unittest.TestCase):
         cloud_projects.delete_file(self.owner,p['id'],'new/name.txt',current['sha256'])
         with self.assertRaises(cloud_projects.CloudProjectError): cloud_projects.read_file(self.owner,p['id'],'new/name.txt')
 
+    def test_file_rename_requires_owned_existing_project(self):
+        p=cloud_projects.create(self.owner,'Owned rename')
+        cloud_projects.write_file(self.owner,p['id'],'notes.txt','keep',None)
+        digest=cloud_projects.read_file(self.owner,p['id'],'notes.txt')['sha256']
+        with self.assertRaisesRegex(cloud_projects.CloudProjectError,'Project not found'):
+            cloud_projects.rename_file(self.other,p['id'],'notes.txt','moved.txt',digest)
+        with self.assertRaisesRegex(cloud_projects.CloudProjectError,'Project not found'):
+            cloud_projects.rename_file(self.owner,'f'*32,'notes.txt','moved.txt',digest)
+        self.assertEqual(cloud_projects.read_file(self.owner,p['id'],'notes.txt')['content'],'keep')
+
     def test_concurrent_stale_saves_have_one_winner(self):
         p=cloud_projects.create(self.owner,'Concurrent')
         cloud_projects.write_file(self.owner,p['id'],'file.txt','base',None)
@@ -92,6 +102,64 @@ class CloudProjectTests(unittest.TestCase):
         cloud_projects.delete(self.owner,p['id'])
         self.assertEqual(cloud_projects.list_projects(self.owner),[])
         self.assertFalse((config.DATA_DIR/'owner-projects'/str(self.owner)/p['id']).exists())
+
+    def test_writes_cannot_exceed_the_project_total_size_limit(self):
+        p=cloud_projects.create(self.owner,'Bounded')
+        with patch.object(cloud_projects,'MAX_PROJECT_TOTAL_BYTES',5):
+            cloud_projects.write_file(self.owner,p['id'],'a.txt','abc',None)
+            with self.assertRaisesRegex(cloud_projects.CloudProjectError,'total size'):
+                cloud_projects.write_file(self.owner,p['id'],'b.txt','def',None)
+            digest=cloud_projects.read_file(self.owner,p['id'],'a.txt')['sha256']
+            with self.assertRaisesRegex(cloud_projects.CloudProjectError,'total size'):
+                cloud_projects.write_file(self.owner,p['id'],'a.txt','abcdef',digest)
+        self.assertEqual(cloud_projects.read_file(self.owner,p['id'],'a.txt')['content'],'abc')
+        self.assertEqual([f['path'] for f in cloud_projects.get(self.owner,p['id'])['files']],['a.txt'])
+
+    def test_storage_failure_during_delete_keeps_the_project_record(self):
+        p=cloud_projects.create(self.owner,'Keep on failure')
+        cloud_projects.write_file(self.owner,p['id'],'notes.txt','kept',None)
+        real=cloud_projects.get_storage()
+        class FailingDelete:
+            def __getattr__(self,name): return getattr(real,name)
+            def delete_project(self,owner,project): raise cloud_projects.StorageError('storage failed')
+        with patch.object(cloud_projects,'get_storage',return_value=FailingDelete()):
+            with self.assertRaisesRegex(cloud_projects.CloudProjectError,'storage is unavailable'):
+                cloud_projects.delete(self.owner,p['id'])
+        self.assertEqual([x['id'] for x in cloud_projects.list_projects(self.owner)],[p['id']])
+        self.assertEqual(cloud_projects.read_file(self.owner,p['id'],'notes.txt')['content'],'kept')
+
+    def test_restore_locks_and_rewrites_project_and_file_version_metadata(self):
+        p=cloud_projects.create(self.owner,'Restore metadata')
+        cloud_projects.write_file(self.owner,p['id'],'notes.txt','durable',None)
+        archive=cloud_projects.get_storage().backup_project(self.owner,p['id'])
+        current=cloud_projects.read_file(self.owner,p['id'],'notes.txt')
+        cloud_projects.delete_file(self.owner,p['id'],'notes.txt',current['sha256'])
+        with database.connect() as db:
+            db.execute('INSERT INTO cloud_file_versions(project_id,relative_path,digest,updated_at) '
+                       'VALUES(?,?,?,?)',(p['id'],'stale.txt','0'*64,'2000-01-01T00:00:00+00:00'))
+        before=cloud_projects.get(self.owner,p['id'])['version']
+        stamp='2030-01-01T00:00:00+00:00'
+        class TrackingLock:
+            def __init__(self): self.entered=0
+            def __enter__(self): self.entered+=1; return self
+            def __exit__(self,*_exc): return False
+        lock=TrackingLock()
+        with patch.object(cloud_projects,'_FILE_LOCK',lock), \
+                patch.object(cloud_projects,'_now',return_value=stamp):
+            restored=cloud_projects.restore(self.owner,p['id'],archive)
+        self.assertEqual(restored,1)
+        self.assertEqual(lock.entered,1)
+        project=cloud_projects.get(self.owner,p['id'])
+        self.assertEqual(project['version'],before+1)
+        self.assertEqual(project['updated_at'],stamp)
+        self.assertEqual(cloud_projects.read_file(self.owner,p['id'],'notes.txt')['content'],'durable')
+        with database.connect() as db:
+            rows=[dict(row) for row in db.execute(
+                'SELECT relative_path,digest,updated_at FROM cloud_file_versions WHERE project_id=?',
+                (p['id'],)).fetchall()]
+        self.assertEqual([row['relative_path'] for row in rows],['notes.txt'])
+        self.assertEqual(rows[0]['digest'],hashlib.sha256(b'durable').hexdigest())
+        self.assertEqual(rows[0]['updated_at'],stamp)
 
     def test_emergency_stop_blocks_project_mutations_without_changes(self):
         p=cloud_projects.create(self.owner,'Protected')

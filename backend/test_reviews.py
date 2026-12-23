@@ -80,6 +80,19 @@ class ReviewTests(unittest.TestCase):
             reviews.approve(OWNER, JOB, summary['diff_digest'], reviewed=True)
         return summary
 
+    def test_snapshot_registration_repairs_a_missing_database_row_on_retry(self):
+        with database.connect() as db:
+            db.execute("DELETE FROM job_artifacts WHERE job_id=? AND kind='snapshot'", (JOB,))
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM job_artifacts WHERE job_id=? AND kind='snapshot'", (JOB,)).fetchone())
+        with patch.object(config, 'ARTIFACT_BACKEND', 'local'), \
+                patch.object(config, 'ARTIFACT_DIR', Path(self.tmp.name) / 'artifacts'):
+            summary = reviews.register_snapshot(self.job, self.base, self.base_meta)
+        self.assertEqual(summary['snapshot_digest'], self.base_meta['manifest_digest'])
+        with database.connect() as db:
+            self.assertIsNotNone(db.execute(
+                "SELECT 1 FROM job_artifacts WHERE job_id=? AND kind='snapshot'", (JOB,)).fetchone())
+
     def test_result_is_stored_as_private_artifacts_not_in_the_review_row(self):
         summary = self._record()
         self.assertEqual(summary['changes'], 3)
@@ -451,6 +464,60 @@ class ReviewTests(unittest.TestCase):
             db.execute("UPDATE job_reviews SET status='applied' WHERE job_id=?", (JOB,))
         with self.assertRaisesRegex(reviews.ReviewError, 'applied'):
             self._record()
+
+    def test_applied_and_rolled_back_reviews_reject_retries_before_artifact_writes(self):
+        self._record()
+        result_key = artifacts.artifact_key(OWNER, JOB, GEN, 'result')
+        diff_key = artifacts.artifact_key(OWNER, JOB, GEN, 'diff')
+        alternate, _ = transfer.build_archive([('src/a.txt', b'changed-again'), ('src/new.txt', b'new-file')])
+        with patch.object(config, 'ARTIFACT_BACKEND', 'local'), \
+                patch.object(config, 'ARTIFACT_DIR', Path(self.tmp.name) / 'artifacts'):
+            store = reviews._artifact_store()
+            original_result = store.get(result_key)
+            original_diff = store.get(diff_key)
+        for status in ('applied', 'rolled_back'):
+            with self.subTest(status=status):
+                with database.connect() as db:
+                    db.execute("UPDATE job_reviews SET status=? WHERE job_id=?", (status, JOB))
+                with self.assertRaisesRegex(reviews.ReviewError, 'already has an applied result'):
+                    self._record(archive=alternate)
+                with patch.object(config, 'ARTIFACT_BACKEND', 'local'), \
+                        patch.object(config, 'ARTIFACT_DIR', Path(self.tmp.name) / 'artifacts'):
+                    store = reviews._artifact_store()
+                    self.assertEqual(store.get(result_key), original_result)
+                    self.assertEqual(store.get(diff_key), original_diff)
+
+    def test_result_retry_cannot_overwrite_conflicting_same_generation_artifacts(self):
+        self._record()
+        result_key = artifacts.artifact_key(OWNER, JOB, GEN, 'result')
+        diff_key = artifacts.artifact_key(OWNER, JOB, GEN, 'diff')
+        alternate, _ = transfer.build_archive([('src/a.txt', b'other-a'), ('src/new.txt', b'new-file')])
+        with patch.object(config, 'ARTIFACT_BACKEND', 'local'), \
+                patch.object(config, 'ARTIFACT_DIR', Path(self.tmp.name) / 'artifacts'):
+            store = reviews._artifact_store()
+            original_result = store.get(result_key)
+            original_diff = store.get(diff_key)
+        with self.assertRaisesRegex(reviews.ReviewError, 'different result'):
+            self._record(archive=alternate)
+        with patch.object(config, 'ARTIFACT_BACKEND', 'local'), \
+                patch.object(config, 'ARTIFACT_DIR', Path(self.tmp.name) / 'artifacts'):
+            store = reviews._artifact_store()
+            self.assertEqual(store.get(result_key), original_result)
+            self.assertEqual(store.get(diff_key), original_diff)
+            store.put(diff_key, b'{}')
+        with self.assertRaisesRegex(reviews.ReviewError, 'different diff'):
+            self._record()
+        with patch.object(config, 'ARTIFACT_BACKEND', 'local'), \
+                patch.object(config, 'ARTIFACT_DIR', Path(self.tmp.name) / 'artifacts'):
+            store = reviews._artifact_store()
+            self.assertEqual(store.get(result_key), original_result)
+            self.assertEqual(store.get(diff_key), b'{}')
+
+    def test_artifact_limit_accommodates_a_maximum_size_diff(self):
+        # Base64 expands the 20 MB project limit by 4/3; the artifact bound must
+        # leave room for JSON/base64 expansion plus diff metadata.
+        minimum_serialized = (transfer.MAX_TOTAL_BYTES * 4 + 2) // 3
+        self.assertGreaterEqual(artifacts.MAX_ARTIFACT_BYTES, minimum_serialized + 1_000_000)
 
 
 if __name__ == '__main__':

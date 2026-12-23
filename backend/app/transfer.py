@@ -134,6 +134,11 @@ def read_archive(archive_bytes, *, expected_manifest_digest=None):
                 raise TransferError("Invalid transfer archive member list.")
             if "manifest.json" not in names:
                 raise TransferError("Transfer archive has no manifest.")
+            manifest_info = archive.getinfo("manifest.json")
+            if manifest_info.is_dir() or manifest_info.flag_bits & 0x1:
+                raise TransferError("Encrypted or directory transfer manifest is not allowed.")
+            if manifest_info.file_size < 0 or manifest_info.file_size > 2_000_000:
+                raise TransferError("Transfer manifest is too large.")
             raw_manifest = archive.read("manifest.json")
             if len(raw_manifest) > 2_000_000:
                 raise TransferError("Transfer manifest is too large.")
@@ -342,7 +347,8 @@ def issue_token(job_id, worker_id, generation, direction, *, ttl=None, max_bytes
 
 
 def verify_token(token, *, job_id, worker_id, generation, direction):
-    if not isinstance(token, str) or len(token) > 4096 or token.count(".") != 1:
+    if (not isinstance(token, str) or not token.isascii() or len(token) > 4096
+            or token.count(".") != 1):
         raise TransferError("Invalid transfer authorization.")
     encoded, supplied = token.split(".", 1)
     expected = _b64(hmac.new(_secret(), encoded.encode("ascii"), hashlib.sha256).digest())

@@ -12,10 +12,16 @@ ACTIVE_STATES = ('claimed', 'running')
 CLAIM_ADVISORY_LOCK = 741993022
 
 class JobError(ValueError): pass
+class JobQueueUnavailable(JobError):
+    """Raised when the durable queue backend or its submission path is unavailable."""
+
 
 def _now(): return datetime.now(timezone.utc)
 def _require_postgres():
-    if config.DATABASE_BACKEND != 'postgresql': raise JobError('Persistent job queue requires PostgreSQL.')
+    if config.DATABASE_BACKEND != 'postgresql': raise JobQueueUnavailable('Persistent job queue requires PostgreSQL.')
+def require_queue():
+    """Fail closed before callers mutate workflow state for an unsupported queue."""
+    _require_postgres()
 def _jsonb(value):
     from psycopg.types.json import Jsonb
     return Jsonb(value)
@@ -83,8 +89,7 @@ def _lock_claim(db):
     if getattr(db, 'is_postgres', False):
         db.execute('SELECT pg_advisory_xact_lock(?)', (CLAIM_ADVISORY_LOCK,))
 
-def submit(owner_id, project_id, workflow_id, payload, *, job_type='approved_workflow', dedupe_key=None, timeout=900, max_attempts=3):
-    _require_postgres()
+def _validate_submission(payload, job_type, dedupe_key, max_attempts, timeout):
     if not isinstance(payload, dict): raise JobError('Invalid job payload.')
     try: encoded=json.dumps(payload)
     except (TypeError, ValueError): raise JobError('Invalid job payload.')
@@ -93,27 +98,37 @@ def submit(owner_id, project_id, workflow_id, payload, *, job_type='approved_wor
     if not is_supported(job_type, payload): raise JobError('Unsupported job type or payload.')
     if dedupe_key is not None and (not isinstance(dedupe_key, str) or not dedupe_key.strip() or len(dedupe_key) > 200):
         raise JobError('Invalid job dedupe key.')
+
+
+def submit_in_db(db, owner_id, project_id, workflow_id, payload, *, job_type='approved_workflow', dedupe_key=None, timeout=900, max_attempts=3):
+    """Validate and enqueue inside the caller's existing transaction."""
+    _validate_submission(payload, job_type, dedupe_key, max_attempts, timeout)
+    wf=db.execute('SELECT * FROM workflows WHERE id=? AND owner_id=? FOR UPDATE', (workflow_id,owner_id)).fetchone()
+    if not wf: raise JobError('Workflow not found.')
+    expected=wf['cloud_project_id'] or (str(wf['project_id']) if wf['project_id'] else None)
+    if project_id is None: project_id = expected
+    elif project_id != expected: raise JobError('Project and workflow do not match.')
+    if wf['status'] != 'execution_approved' or not wf['plan_json'] or not wf['plan_hash']:
+        raise JobError('Separate execution approval is required.')
+    digest=hashlib.sha256(json.dumps(json.loads(wf['plan_json']),ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    approval=db.execute("SELECT plan_hash,approved_at FROM workflow_approvals WHERE workflow_id=? AND owner_id=? AND approval_type='execution'",(workflow_id,owner_id)).fetchone()
+    expiry=wf['execution_approval_expires_at']
+    if digest != wf['plan_hash'] or not approval or approval['plan_hash'] != digest or not expiry or datetime.fromisoformat(expiry) <= _now():
+        raise JobError('Execution approval is missing, expired, or no longer matches the plan.')
+    dedupe_key=dedupe_key or f'workflow:{workflow_id}'
+    job_id=str(uuid.uuid4()); now=_now()
+    db.execute('INSERT INTO jobs(id,owner_id,project_id,workflow_id,job_type,state,payload,created_at,scheduled_at,max_attempts,execution_timeout_seconds,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING',
+      (job_id,owner_id,project_id,workflow_id,job_type,'queued',_jsonb(payload),now.isoformat(),now,max_attempts,timeout,dedupe_key))
+    row=db.execute('SELECT * FROM jobs WHERE dedupe_key=?',(dedupe_key,)).fetchone()
+    if not row or row['owner_id'] != owner_id or row['workflow_id'] != workflow_id or row['job_type'] != job_type or row['project_id'] != project_id:
+        raise JobError('Job submission conflicts with an existing job.')
+    return _dict(row)
+
+
+def submit(owner_id, project_id, workflow_id, payload, *, job_type='approved_workflow', dedupe_key=None, timeout=900, max_attempts=3):
+    _require_postgres()
     with connect() as db:
-        wf=db.execute('SELECT * FROM workflows WHERE id=? AND owner_id=? FOR UPDATE', (workflow_id,owner_id)).fetchone()
-        if not wf: raise JobError('Workflow not found.')
-        expected=wf['cloud_project_id'] or (str(wf['project_id']) if wf['project_id'] else None)
-        if project_id is None: project_id = expected
-        elif project_id != expected: raise JobError('Project and workflow do not match.')
-        if wf['status'] != 'execution_approved' or not wf['plan_json'] or not wf['plan_hash']:
-            raise JobError('Separate execution approval is required.')
-        digest=hashlib.sha256(json.dumps(json.loads(wf['plan_json']),ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-        approval=db.execute("SELECT plan_hash,approved_at FROM workflow_approvals WHERE workflow_id=? AND owner_id=? AND approval_type='execution'",(workflow_id,owner_id)).fetchone()
-        expiry=wf['execution_approval_expires_at']
-        if digest != wf['plan_hash'] or not approval or approval['plan_hash'] != digest or not expiry or datetime.fromisoformat(expiry) <= _now():
-            raise JobError('Execution approval is missing, expired, or no longer matches the plan.')
-        dedupe_key=dedupe_key or f'workflow:{workflow_id}'
-        job_id=str(uuid.uuid4()); now=_now()
-        db.execute('INSERT INTO jobs(id,owner_id,project_id,workflow_id,job_type,state,payload,created_at,scheduled_at,max_attempts,execution_timeout_seconds,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO NOTHING',
-          (job_id,owner_id,project_id,workflow_id,job_type,'queued',_jsonb(payload),now.isoformat(),now,max_attempts,timeout,dedupe_key))
-        row=db.execute('SELECT * FROM jobs WHERE dedupe_key=?',(dedupe_key,)).fetchone()
-        if not row or row['owner_id'] != owner_id or row['workflow_id'] != workflow_id or row['job_type'] != job_type or row['project_id'] != project_id:
-            raise JobError('Job submission conflicts with an existing job.')
-        return _dict(row)
+        return submit_in_db(db, owner_id, project_id, workflow_id, payload, job_type=job_type, dedupe_key=dedupe_key, timeout=timeout, max_attempts=max_attempts)
 
 def get(job_id, owner_id):
     if config.DATABASE_BACKEND != 'postgresql': return None
@@ -121,6 +136,16 @@ def get(job_id, owner_id):
 def history(owner_id, limit=100):
     if config.DATABASE_BACKEND != 'postgresql': return []
     with connect() as db: return [_dict(x) for x in db.execute('SELECT * FROM jobs WHERE owner_id=? ORDER BY created_at DESC LIMIT ?', (owner_id,min(max(limit,1),500))).fetchall()]
+
+def active_for_workflow(owner_id, workflow_id):
+    """Return the active queue job for one owned workflow without history limits."""
+    if config.DATABASE_BACKEND != 'postgresql': return None
+    with connect() as db:
+        return _dict(db.execute(
+            "SELECT * FROM jobs WHERE owner_id=? AND workflow_id=? "
+            "AND state IN ('queued','claimed','running') ORDER BY created_at DESC LIMIT 1",
+            (int(owner_id), int(workflow_id)),
+        ).fetchone())
 
 def _register_worker(worker_id, now, owner_id=None):
     # Keep this in its own transaction so claim locks jobs before workers.
@@ -213,7 +238,11 @@ def acknowledge(job_id, worker_id, *, generation=None, require_generation=False)
     worker_id=_worker_identity(worker_id)
     now=_now(); expired_error=None
     with connect() as db:
-        row=db.execute("SELECT * FROM jobs WHERE id=? AND worker_id=? AND state='claimed' FOR UPDATE",(job_id,worker_id)).fetchone()
+        # Include ``running`` so a lost acknowledgement response can be retried
+        # safely. Without this, the first ack would commit and a network retry
+        # would fail forever, leaving the worker unable to start or release the
+        # claimed attempt.
+        row=db.execute("SELECT * FROM jobs WHERE id=? AND worker_id=? AND state IN ('claimed','running') FOR UPDATE",(job_id,worker_id)).fetchone()
         if not row: raise JobError('Job lease is no longer valid.')
         if require_generation and generation is None: raise JobError('Attempt generation is required.')
         _check_generation(row, generation)
@@ -228,6 +257,14 @@ def acknowledge(job_id, worker_id, *, generation=None, require_generation=False)
             return 'cancelled'
         elif not is_supported(row['job_type'], row['payload']):
             raise JobError('Unsupported job type; acknowledge refused.')
+        elif row['state'] == 'running':
+            # Idempotent retry of an acknowledgement whose response was lost.
+            # Renew the lease within the existing absolute deadline and never
+            # restart the running workflow transition.
+            until=_lease_until(now,row)
+            db.execute("UPDATE jobs SET heartbeat_at=?,lease_expires_at=? WHERE id=? AND state='running' AND attempt_generation=?",(now,until,job_id,int(_row_value(row,'attempt_generation',0) or 0)))
+            db.execute('UPDATE workers SET last_seen_at=? WHERE worker_id=?',(now,worker_id))
+            return 'running'
         else:
             until=_lease_until(now,row)
             db.execute("UPDATE jobs SET state='running',started_at=COALESCE(started_at,?),heartbeat_at=?,lease_expires_at=? WHERE id=? AND state='claimed' AND attempt_generation=?",(now,now,until,job_id,int(_row_value(row,'attempt_generation',0) or 0)))
@@ -254,8 +291,10 @@ def heartbeat(job_id, worker_id, *, generation=None, require_generation=False):
         db.execute('UPDATE jobs SET heartbeat_at=?,lease_expires_at=? WHERE id=? AND state IN (\'claimed\',\'running\') AND attempt_generation=?',(now,until,job_id,int(_row_value(row,'attempt_generation',0) or 0)))
         db.execute('UPDATE workers SET last_seen_at=? WHERE worker_id=?',(now,worker_id))
         deadline=_as_datetime(_row_value(row,'deadline_at'))
+        lease_remaining=max(0,int((until-now).total_seconds()))
         return {'valid':True,'cancel_requested':bool(row['cancel_requested']),'deadline_at':deadline.isoformat() if deadline else None,
-                'remaining_seconds':max(0,int((deadline-now).total_seconds())) if deadline else None}
+                'remaining_seconds':max(0,int((deadline-now).total_seconds())) if deadline else None,
+                'lease_expires_at':until.isoformat(),'lease_remaining_seconds':lease_remaining}
 
 def finish(job_id, worker_id, *, error=None, retryable=True, generation=None, require_generation=False):
     _require_postgres()
@@ -297,6 +336,7 @@ def worker_job(job_id, worker_id, *, generation=None):
     worker_id = _worker_identity(worker_id)
     generation = _generation_or_none(generation)
     now = _now()
+    expired_error = None
     with connect() as db:
         row = db.execute(
             "SELECT * FROM jobs WHERE id=? AND worker_id=? AND state IN ('claimed','running') FOR UPDATE",
@@ -308,10 +348,15 @@ def worker_job(job_id, worker_id, *, generation=None):
         expiry = _expiry_reason(row, now)
         if expiry:
             _expire_job(db, row, now, 'Execution deadline exceeded.' if expiry == 'deadline' else 'Worker lease expired.')
-            raise JobError('Execution deadline exceeded.' if expiry == 'deadline' else 'Job lease is no longer valid.')
-        if _row_value(row, 'cancel_requested'):
+            # Commit the recovery state before reporting the expiry to the
+            # worker; raising inside the transaction would roll it back.
+            expired_error = 'Execution deadline exceeded.' if expiry == 'deadline' else 'Job lease is no longer valid.'
+        elif _row_value(row, 'cancel_requested'):
             raise JobError('Job cancellation was requested.')
-        return _dict(row)
+        else:
+            return _dict(row)
+    if expired_error:
+        raise JobError(expired_error)
 
 
 def _generation_or_none(value):

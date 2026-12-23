@@ -37,8 +37,11 @@ Use PostgreSQL 15 or newer with TLS. The application pool is configured by
    DDL or ownership of other schemas.
 4. Set the role password out-of-band through your secret manager. Never commit a
    password, connection string, or certificate key.
-5. Run `PYTHONPATH=backend python scripts/verify_migrations.py --database postgresql`
-   against the target before serving traffic. Expected version: 12.
+5. Initialize the target schema by starting the API once with hosted execution
+   still disabled, then run the read-only verifier
+   `PYTHONPATH=backend python scripts/verify_migrations.py --database postgresql`
+   before serving traffic. Expected version: 13. The verifier never creates or
+   migrates a database.
 6. Before any upgrade, take an independent backup and confirm restore capability.
    The application takes an advisory lock during initialization, but it does not
    replace a database backup.
@@ -102,9 +105,15 @@ invalidates outstanding transfer tokens.
    explicit loopback development run.
 4. Do not install database drivers or object-storage credentials on the worker.
    The worker uses the queue API and short-lived transfer tokens only.
-5. Set an explicit `UAD_WORKER_ID` and a bounded heartbeat interval. The client
-   uses lease/3 with a floor and caps the interval below the lease.
-6. Ensure the worker can be stopped promptly. On shutdown it reports a retryable
+5. Set an explicit `UAD_WORKER_ID` whenever `UAD_WORKER_CREDENTIAL` is set; the
+   worker refuses to start its queue poller without it. Optionally set
+   `UAD_JOB_HEARTBEAT_SECONDS`; otherwise the client uses the server lease
+   window divided by three and caps the interval below the lease.
+6. If a transfer outlives the initial claim tokens, refresh them through
+   `POST /api/internal/queue/{job_id}/transfer` with the active worker ID and
+   attempt generation. Do not widen the token lifetime globally to cover long
+   jobs.
+7. Ensure the worker can be stopped promptly. On shutdown it reports a retryable
    interruption; on lease loss it stops and never reports success.
 
 ## Sandbox isolation
@@ -171,8 +180,8 @@ the `rollback_failed` journal and backup in place for manual recovery.
 | --- | --- | --- |
 | PostgreSQL | `UAD_VERIFY_POSTGRESQL=true` | **Not verified.** No psycopg/psycopg_pool or test database in this environment; integration test skips. |
 | Sandbox isolation | `UAD_VERIFY_SANDBOX_ISOLATION=true` | **Not verified.** No cluster, strong runtime, or executor image; tests are manifest/unit only. |
-| Worker auth/fencing | `UAD_VERIFY_WORKER_AUTH_FENCING=true` | Unit tests pass; real PostgreSQL concurrency not run. |
-| Snapshot/diff | `UAD_VERIFY_SNAPSHOT_DIFF=true` | Unit/endpoint tests pass; no live worker transfer run. |
+| Worker auth/fencing | `UAD_VERIFY_WORKER_AUTH_FENCING=true` | Unit tests and a loopback HTTP lifecycle test pass; real PostgreSQL concurrency not run. |
+| Snapshot/diff | `UAD_VERIFY_SNAPSHOT_DIFF=true` | Unit/endpoint and loopback worker-transfer tests pass; no live object-storage worker transfer run. |
 | Apply/rollback | `UAD_VERIFY_APPLY_ROLLBACK=true` | Unit tests pass; no live S3/project restore drill. |
 | Production config | `UAD_VERIFY_PRODUCTION_CONFIG=true` | Validation tested; target environment not provisioned. |
 | Staging drill | `UAD_VERIFY_STAGING_DRILL=true` | **Not performed.** |

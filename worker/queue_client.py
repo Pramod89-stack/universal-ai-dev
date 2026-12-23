@@ -8,6 +8,9 @@ itself: an explicit fixed-interface executor must be supplied.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import io
 import json
 import os
 import random
@@ -20,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from datetime import datetime, timezone
 
 SUPPORTED_JOB_TYPES = frozenset({'approved_workflow'})
@@ -27,7 +31,12 @@ SUPPORTED_PAYLOADS = {'approved_workflow': {'operation': 'approved_workflow_revi
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_TRANSFER_BYTES = 25_000_000
 MAX_REQUEST_BYTES = 34_000_000
+MAX_FILES = 500
+MAX_FILE_BYTES = 1_000_000
+MAX_TOTAL_BYTES = 20_000_000
+SNAPSHOT_FORMAT = 'uad-snapshot-v1'
 _ID = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+_SHA256 = re.compile(r'^[0-9a-f]{64}$')
 
 
 class LeaseLost(RuntimeError):
@@ -54,6 +63,123 @@ def _job_id(value):
     if not isinstance(value, str) or not _ID.fullmatch(value):
         raise ProtocolError('Invalid job identity.')
     return value
+
+
+def _generation(value):
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise ProtocolError('Invalid attempt generation.') from None
+    if value < 0:
+        raise ProtocolError('Invalid attempt generation.')
+    return value
+
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+
+
+def _safe_path(value):
+    if (not isinstance(value, str) or not value or len(value) > 512 or '\x00' in value
+            or '\\' in value or value.startswith('/') or re.match(r'^[A-Za-z]:', value)):
+        raise ProtocolError('Invalid snapshot file path.')
+    parts = value.split('/')
+    if len(parts) > 20 or any(part in ('', '.', '..', '.git') for part in parts):
+        raise ProtocolError('Invalid snapshot file path.')
+    return '/'.join(parts)
+
+
+def snapshot_manifest_digest(archive_bytes):
+    """Validate a downloaded snapshot and return its canonical manifest digest.
+
+    The worker must not trust the archive digest header alone. This independently
+    checks member names, limits, sizes, per-file digests, and the manifest before
+    project content is exposed to an executor.
+    """
+    if not isinstance(archive_bytes, (bytes, bytearray)):
+        raise ProtocolError('Invalid snapshot archive.')
+    archive_bytes = bytes(archive_bytes)
+    if not archive_bytes or len(archive_bytes) > MAX_TRANSFER_BYTES:
+        raise ProtocolError('Snapshot archive exceeds the size limit.')
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+            names = archive.namelist()
+            if len(names) > MAX_FILES + 1 or len(set(names)) != len(names):
+                raise ProtocolError('Invalid snapshot archive member list.')
+            if 'manifest.json' not in names:
+                raise ProtocolError('Snapshot archive has no manifest.')
+            manifest_info = archive.getinfo('manifest.json')
+            if manifest_info.is_dir() or manifest_info.flag_bits & 0x1:
+                raise ProtocolError('Encrypted or directory snapshot manifest is not allowed.')
+            if manifest_info.file_size < 0 or manifest_info.file_size > 2_000_000:
+                raise ProtocolError('Snapshot manifest is too large.')
+            raw_manifest = archive.read('manifest.json')
+            if len(raw_manifest) > 2_000_000:
+                raise ProtocolError('Snapshot manifest is too large.')
+            try:
+                manifest = json.loads(raw_manifest)
+            except (TypeError, ValueError):
+                raise ProtocolError('Snapshot manifest is invalid.') from None
+            if not isinstance(manifest, dict) or manifest.get('format') != SNAPSHOT_FORMAT:
+                raise ProtocolError('Unsupported snapshot archive format.')
+            declared = manifest.get('files')
+            if not isinstance(declared, list) or len(declared) > MAX_FILES:
+                raise ProtocolError('Snapshot manifest exceeds the file count limit.')
+            expected_names = {'manifest.json'}
+            entries = []
+            total = 0
+            seen = set()
+            for item in declared:
+                if not isinstance(item, dict):
+                    raise ProtocolError('Snapshot manifest entry is invalid.')
+                path = _safe_path(item.get('path'))
+                if path in seen:
+                    raise ProtocolError('Duplicate path in snapshot manifest.')
+                seen.add(path)
+                name = 'files/' + path
+                if name not in names or name in expected_names:
+                    raise ProtocolError('Snapshot manifest references a missing or duplicate member.')
+                expected_names.add(name)
+                info = archive.getinfo(name)
+                if info.is_dir() or info.flag_bits & 0x1:
+                    raise ProtocolError('Encrypted or directory snapshot members are not allowed.')
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise ProtocolError('Symlinks are not allowed in snapshots.')
+                if info.file_size < 0 or info.file_size > MAX_FILE_BYTES or info.compress_size < 0:
+                    raise ProtocolError('A snapshot member exceeds the size limit.')
+                total += info.file_size
+                if total > MAX_TOTAL_BYTES:
+                    raise ProtocolError('Snapshot exceeds the total size limit.')
+                data = archive.read(name)
+                if len(data) != info.file_size or len(data) != item.get('size'):
+                    raise ProtocolError('Snapshot member size does not match its manifest.')
+                digest = _sha256(data)
+                if not hmac.compare_digest(digest, str(item.get('sha256', ''))):
+                    raise ProtocolError('Snapshot member digest does not match its manifest.')
+                entries.append({'path': path, 'sha256': digest, 'size': len(data)})
+            if set(names) != expected_names:
+                raise ProtocolError('Unexpected snapshot archive members.')
+    except ProtocolError:
+        raise
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        raise ProtocolError('Invalid snapshot archive.') from exc
+    entries.sort(key=lambda item: item['path'])
+    return _sha256(_canonical({'format': SNAPSHOT_FORMAT, 'files': entries}))
+
+
+def _lease_duration(job, fallback=None):
+    """Use the server-issued lease window when the claim response provides it."""
+    lease_end = _parse_time(job.get('lease_expires_at'))
+    heartbeat = _parse_time(job.get('heartbeat_at'))
+    if lease_end is not None and heartbeat is not None:
+        seconds = (lease_end - heartbeat).total_seconds()
+        if 0 < seconds <= 24 * 3600:
+            return seconds
+    return fallback
 
 
 def _parse_time(value):
@@ -102,7 +228,7 @@ class QueueClient:
         self.max_response_bytes = max(1024, int(max_response_bytes))
         self.opener = opener or urllib.request.build_opener(_NoRedirect())
 
-    def _request(self, path, payload, *, max_response_bytes=None):
+    def _request_response(self, path, payload, *, max_response_bytes=None):
         if not isinstance(path, str) or not path.startswith('/api/internal/queue/') or '..' in path:
             raise ProtocolError('Invalid queue endpoint.')
         body = json.dumps(payload, separators=(',', ':')).encode('utf-8')
@@ -117,7 +243,8 @@ class QueueClient:
             method='POST',
         )
         with self.opener.open(request, timeout=self.timeout) as response:
-            length = response.headers.get('Content-Length')
+            headers = {str(key).lower(): value for key, value in response.headers.items()}
+            length = headers.get('content-length')
             if length is not None:
                 try:
                     if int(length) > limit:
@@ -127,7 +254,10 @@ class QueueClient:
             data = response.read(limit + 1)
             if len(data) > limit:
                 raise ProtocolError('Response exceeds the size limit.')
-        return data
+        return data, headers
+
+    def _request(self, path, payload, *, max_response_bytes=None):
+        return self._request_response(path, payload, max_response_bytes=max_response_bytes)[0]
 
     def call(self, path, payload):
         data = self._request(path, payload)
@@ -136,8 +266,30 @@ class QueueClient:
         if not isinstance(result, dict): raise ProtocolError('Worker API returned an invalid response.')
         return result
 
+    def claim_envelope(self):
+        result = self.call('/api/internal/queue/claim', {'worker_id': self.worker_id})
+        if 'job' not in result:
+            raise ProtocolError('Worker API claim response has no job field.')
+        job = result.get('job')
+        transfer = result.get('transfer')
+        if job is not None and not isinstance(job, dict):
+            raise ProtocolError('Worker API returned an invalid claimed job.')
+        if transfer is not None and not isinstance(transfer, dict):
+            raise ProtocolError('Worker API returned invalid transfer authorization.')
+        return {'job': job, 'transfer': transfer}
+
     def claim(self):
-        return self.call('/api/internal/queue/claim', {'worker_id': self.worker_id}).get('job')
+        return self.claim_envelope()['job']
+
+    def transfer_tokens(self, job_id, attempt_generation):
+        result = self.call(f'/api/internal/queue/{_job_id(job_id)}/transfer', {
+            'worker_id': self.worker_id,
+            'attempt_generation': _generation(attempt_generation),
+        })
+        transfer = result.get('transfer')
+        if not isinstance(transfer, dict):
+            raise ProtocolError('Worker API returned invalid transfer authorization.')
+        return transfer
 
     def acknowledge(self, job_id, attempt_generation=None):
         return self.call(f'/api/internal/queue/{_job_id(job_id)}/ack',
@@ -152,21 +304,43 @@ class QueueClient:
                          {'worker_id': self.worker_id, 'attempt_generation': attempt_generation,
                           'error': (str(error)[:4000] if error is not None else None), 'retryable': bool(retryable)})
 
+    def download_snapshot(self, job_id, attempt_generation, transfer_token):
+        generation = _generation(attempt_generation)
+        data, headers = self._request_response(
+            f'/api/internal/queue/{_job_id(job_id)}/snapshot',
+            {'worker_id': self.worker_id, 'attempt_generation': generation,
+             'transfer_token': transfer_token},
+            max_response_bytes=MAX_TRANSFER_BYTES,
+        )
+        archive_digest = headers.get('x-uad-archive-digest', '')
+        manifest_digest = headers.get('x-uad-snapshot-digest', '')
+        if not _SHA256.fullmatch(archive_digest) or not _SHA256.fullmatch(manifest_digest):
+            raise ProtocolError('Snapshot response is missing valid digest headers.')
+        if not hmac.compare_digest(_sha256(data), archive_digest):
+            raise ProtocolError('Snapshot archive digest does not match the response header.')
+        computed_manifest = snapshot_manifest_digest(data)
+        if not hmac.compare_digest(computed_manifest, manifest_digest):
+            raise ProtocolError('Snapshot manifest digest does not match the response header.')
+        return {'archive': data, 'archive_digest': archive_digest,
+                'manifest_digest': manifest_digest}
+
     def snapshot(self, job_id, attempt_generation, transfer_token):
-        return self._request(f'/api/internal/queue/{_job_id(job_id)}/snapshot',
-                             {'worker_id': self.worker_id, 'attempt_generation': attempt_generation,
-                              'transfer_token': transfer_token},
-                             max_response_bytes=MAX_TRANSFER_BYTES)
+        return self.download_snapshot(job_id, attempt_generation, transfer_token)['archive']
 
     def upload_result(self, job_id, attempt_generation, transfer_token, base_snapshot_digest, archive):
+        generation = _generation(attempt_generation)
+        if not isinstance(archive, (bytes, bytearray)):
+            raise ProtocolError('Result archive must be bytes.')
         if len(archive) > MAX_TRANSFER_BYTES:
             raise ProtocolError('Result archive exceeds the size limit.')
+        if not isinstance(base_snapshot_digest, str) or not _SHA256.fullmatch(base_snapshot_digest):
+            raise ProtocolError('Invalid base snapshot digest.')
         return self.call(f'/api/internal/queue/{_job_id(job_id)}/result', {
             'worker_id': self.worker_id,
-            'attempt_generation': attempt_generation,
+            'attempt_generation': generation,
             'transfer_token': transfer_token,
             'base_snapshot_digest': base_snapshot_digest,
-            'result_archive_base64': base64.b64encode(archive).decode('ascii'),
+            'result_archive_base64': base64.b64encode(bytes(archive)).decode('ascii'),
         })
 
 
@@ -174,7 +348,7 @@ class JobLifecycle:
     """Claim -> ack -> heartbeat/cancel polling -> executor -> finish."""
 
     def __init__(self, client, job, executor, *, lease_seconds=60, stop_event=None,
-                 sleep=time.sleep, clock=time.monotonic, heartbeat_interval=None):
+                 sleep=time.sleep, clock=time.monotonic, heartbeat_interval=None, transfer=None):
         self.client = client
         self.job = job
         self.executor = executor
@@ -183,6 +357,7 @@ class JobLifecycle:
         self.sleep = sleep
         self.clock = clock
         self.heartbeat_interval = heartbeat_interval
+        self.transfer = transfer
 
     def run(self):
         job = self.job
@@ -192,6 +367,12 @@ class JobLifecycle:
         generation = job.get('attempt_generation')
         if not isinstance(generation, int) or generation < 0:
             raise ProtocolError('Claimed job has no attempt generation.')
+        # Prefer the lease window written by the server over a possibly
+        # mismatched worker environment. A shorter server lease otherwise
+        # expires before the first local heartbeat.
+        server_lease = _lease_duration(job)
+        if server_lease is not None:
+            self.lease_seconds = max(1, int(server_lease))
         ack = self.client.acknowledge(job_id, attempt_generation=generation)
         if ack.get('state') == 'cancelled':
             return 'cancelled'
@@ -199,6 +380,7 @@ class JobLifecycle:
         lease_lost = threading.Event()
         stop_heartbeat = threading.Event()
         interval = max(0.01, float(self.heartbeat_interval)) if self.heartbeat_interval is not None else max(1.0, self.lease_seconds / 3.0)
+        interval = min(interval, max(1.0, self.lease_seconds * 0.8))
         local_lease = self.clock() + self.lease_seconds
 
         def beat():
@@ -219,7 +401,11 @@ class JobLifecycle:
                     if result.get('cancel_requested'):
                         cancelled.set()
                         return
-                    local_lease = self.clock() + self.lease_seconds
+                    remaining = result.get('lease_remaining_seconds')
+                    if isinstance(remaining, (int, float)) and remaining > 0:
+                        local_lease = self.clock() + max(1.0, float(remaining))
+                    else:
+                        local_lease = self.clock() + self.lease_seconds
                 except Exception:
                     consecutive_failures += 1
                     # A transient API failure is tolerated only until the
@@ -264,16 +450,29 @@ class JobLifecycle:
             return 'failed'
         if result.get('success') is not True:
             error = result.get('error') or 'Executor reported failure.'
-            self.client.finish(job_id, str(error), retryable=bool(result.get('retryable', True)),
-                               attempt_generation=generation)
-            return 'failed'
+            state = self._finish_state(self.client.finish(
+                job_id, str(error), retryable=bool(result.get('retryable', True)),
+                attempt_generation=generation), default='failed')
+            return 'cancelled' if state == 'cancelled' else 'failed'
         # Final check immediately before success. Cancellation may have arrived
         # while the executor was returning.
         if cancelled.is_set() or lease_lost.is_set() or self.stop_event.is_set():
             self._finish_failure(job_id, generation, 'Job was cancelled before success could be reported.', retryable=False)
             return 'cancelled'
-        self.client.finish(job_id, attempt_generation=generation)
-        return 'completed'
+        state = self._finish_state(self.client.finish(job_id, attempt_generation=generation))
+        if state not in {'completed', 'cancelled', 'failed'}:
+            raise ProtocolError('Worker API returned an unexpected finish state.')
+        return state
+
+    @staticmethod
+    def _finish_state(response, *, default=None):
+        state = response.get('state') if isinstance(response, dict) else response
+        if not isinstance(state, str) or state not in {
+                'queued', 'claimed', 'running', 'completed', 'failed', 'cancelled'}:
+            if default is not None:
+                return default
+            raise ProtocolError('Worker API returned an invalid finish state.')
+        return state
 
     def _finish_failure(self, job_id, generation, message, *, retryable):
         try:
@@ -283,7 +482,8 @@ class JobLifecycle:
             pass
 
 
-def process_job(client, job, executor=None, *, lease_seconds=60, stop_event=None):
+def process_job(client, job, executor=None, *, lease_seconds=60, stop_event=None,
+                transfer=None, heartbeat_interval=None):
     """Validate before acknowledging. Unknown work is failed explicitly.
 
     Without an executor, this remains a fail-closed control-plane client and
@@ -302,26 +502,48 @@ def process_job(client, job, executor=None, *, lease_seconds=60, stop_event=None
         return client.finish(job_id, 'No safe job handler is registered; hosted execution remains disabled.',
                              retryable=False, attempt_generation=generation)
     return JobLifecycle(client, job, executor, lease_seconds=lease_seconds,
-                        stop_event=stop_event).run()
+                        stop_event=stop_event, transfer=transfer,
+                        heartbeat_interval=heartbeat_interval).run()
 
 
 def poll(stop_event, client=None, executor=None):
-    url = os.environ.get('UAD_API_URL', '').rstrip('/')
-    token = os.environ.get('UAD_WORKER_CREDENTIAL') or os.environ.get('UAD_WORKER_TOKEN', '')
-    if not url or not token: return
-    client = client or QueueClient(url, token, worker_id=os.environ.get('UAD_WORKER_ID') or None)
+    if client is None:
+        url = os.environ.get('UAD_API_URL', '').rstrip('/')
+        token = os.environ.get('UAD_WORKER_CREDENTIAL') or os.environ.get('UAD_WORKER_TOKEN', '')
+        if not url or not token: return
+        client = QueueClient(url, token, worker_id=os.environ.get('UAD_WORKER_ID') or None)
     lease = max(15, int(os.environ.get('UAD_JOB_LEASE_SECONDS', '60')))
+    try:
+        heartbeat_interval = float(os.environ.get('UAD_JOB_HEARTBEAT_SECONDS', '') or 0)
+    except ValueError:
+        heartbeat_interval = None
+    if heartbeat_interval is not None and heartbeat_interval <= 0:
+        heartbeat_interval = None
     attempt = 0
     while not stop_event.is_set():
         try:
-            job = client.claim()
+            if hasattr(client, 'claim_envelope'):
+                envelope = client.claim_envelope()
+            else:
+                envelope = {'job': client.claim(), 'transfer': None}
+            job = envelope.get('job')
+            transfer = envelope.get('transfer')
             attempt = 0
             if not job:
                 stop_event.wait(2)
                 continue
-            process_job(client, job, executor, lease_seconds=lease, stop_event=stop_event)
+            if transfer is not None and isinstance(job, dict):
+                job = dict(job)
+                job['transfer'] = transfer
+            process_job(client, job, executor, lease_seconds=lease,
+                        stop_event=stop_event, transfer=transfer,
+                        heartbeat_interval=heartbeat_interval)
         except LeaseLost:
             # Do not touch the server again; the queue owns recovery.
+            if not stop_event.is_set(): stop_event.wait(1)
+        except JobCancelled:
+            # A deadline can cancel one attempt without stopping the worker.
+            # Shutdown already sets stop_event, so the loop exits naturally.
             if not stop_event.is_set(): stop_event.wait(1)
         except (urllib.error.URLError, TimeoutError, OSError, ProtocolError, ValueError):
             if not stop_event.is_set():

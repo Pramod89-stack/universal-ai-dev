@@ -59,6 +59,13 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(transfer.TransferError, 'total size'):
                 transfer.build_archive([('a', b'123'), ('b', b'456')])
 
+    def test_oversized_manifest_is_rejected_before_decompression(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('manifest.json', b' ' * 2_100_000)
+        with self.assertRaisesRegex(transfer.TransferError, 'manifest is too large'):
+            transfer.read_archive(payload.getvalue())
+
     def test_manifest_digest_mismatch_is_rejected(self):
         archive, _ = transfer.build_archive([('a.txt', b'a')])
         with zipfile.ZipFile(io.BytesIO(archive)) as original:
@@ -130,6 +137,14 @@ class TransferTokenTests(unittest.TestCase):
         with patch.object(config, 'TRANSFER_SECRET', ''):
             with self.assertRaises(transfer.TransferError):
                 transfer.issue_token('job-1', 'worker-1', 1, 'download')
+
+    def test_non_ascii_tokens_are_rejected_as_transfer_errors(self):
+        token = transfer.issue_token('job-1', 'worker-1', 1, 'download')
+        for value in ('é' + token, token + 'é', 'é'):
+            with self.subTest(value=value[:4]):
+                with self.assertRaisesRegex(transfer.TransferError, 'Invalid transfer authorization'):
+                    transfer.verify_token(value, job_id='job-1', worker_id='worker-1',
+                                          generation=1, direction='download')
 
 
 if __name__ == '__main__':

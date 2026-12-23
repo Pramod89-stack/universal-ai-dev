@@ -5,6 +5,10 @@ from pathlib import Path
 from typing import Protocol
 from . import config
 
+MAX_PROJECT_FILES=500
+MAX_PROJECT_FILE_BYTES=1_000_000
+MAX_PROJECT_TOTAL_BYTES=20_000_000
+
 class StorageError(RuntimeError): pass
 class StorageConflict(StorageError): pass
 
@@ -97,17 +101,27 @@ class S3ProjectStorage:
     adapter='s3'
     def __init__(self,client=None):
         self.bucket=os.environ.get('UAD_S3_BUCKET','')
+        endpoint=os.environ.get('UAD_S3_ENDPOINT','').strip()
+        # The artifact store already enforces this. Project storage is also
+        # usable in production without hosted execution, so it must not accept
+        # a plaintext endpoint there either. An empty endpoint means boto3's
+        # default HTTPS AWS endpoint.
+        if config.IS_PRODUCTION and endpoint and not endpoint.startswith('https://'):
+            raise StorageError('Production object storage requires an HTTPS endpoint.')
         if client is None:
             try: import boto3
             except ImportError as exc: raise StorageError('S3 storage requires optional boto3.') from exc
-            client=boto3.client('s3',endpoint_url=os.environ.get('UAD_S3_ENDPOINT') or None,region_name=os.environ.get('UAD_S3_REGION','us-east-1'),aws_access_key_id=os.environ.get('UAD_S3_ACCESS_KEY'),aws_secret_access_key=os.environ.get('UAD_S3_SECRET_KEY'))
+            client=boto3.client('s3',endpoint_url=endpoint or None,region_name=os.environ.get('UAD_S3_REGION','us-east-1'),aws_access_key_id=os.environ.get('UAD_S3_ACCESS_KEY'),aws_secret_access_key=os.environ.get('UAD_S3_SECRET_KEY'))
         self.client=client
         if not self.bucket: raise StorageError('UAD_S3_BUCKET is required for S3 storage.')
     def read(self,owner,project,path):
-        try: return self.client.get_object(Bucket=self.bucket,Key=_key(owner,project,path))['Body'].read()
+        try:
+            data=self.client.get_object(Bucket=self.bucket,Key=_key(owner,project,path))['Body'].read(MAX_PROJECT_FILE_BYTES+1)
         except Exception as exc:
             if getattr(exc,'response',{}).get('ResponseMetadata',{}).get('HTTPStatusCode')==404: return None
             raise StorageError('Object storage read failed.') from exc
+        if len(data)>MAX_PROJECT_FILE_BYTES: raise StorageError('Project file exceeds the size limit.')
+        return data
     def write(self,owner,project,path,data,expected):
         key=_key(owner,project,path); args={'Bucket':self.bucket,'Key':key,'Body':data,'Metadata':{'sha256':hashlib.sha256(data).hexdigest()},'ContentType':'application/octet-stream'}
         try:
@@ -120,22 +134,57 @@ class S3ProjectStorage:
         except StorageConflict: raise
         except Exception as exc: raise StorageConflict('Concurrent update or object storage write failure.') from exc
     def delete(self,owner,project,path,expected):
-        data=self.read(owner,project,path)
-        if data is None or hashlib.sha256(data).hexdigest()!=expected: raise StorageConflict('File changed since it was loaded. Reload it before deleting.')
-        self.client.delete_object(Bucket=self.bucket,Key=_key(owner,project,path))
+        key=_key(owner,project,path)
+        try:
+            response=self.client.get_object(Bucket=self.bucket,Key=key)
+            data=response['Body'].read(MAX_PROJECT_FILE_BYTES+1)
+            etag=response.get('ETag')
+        except Exception as exc:
+            if getattr(exc,'response',{}).get('ResponseMetadata',{}).get('HTTPStatusCode')==404:
+                raise StorageConflict('File changed since it was loaded. Reload it before deleting.') from exc
+            raise StorageError('Object storage read failed.') from exc
+        if len(data)>MAX_PROJECT_FILE_BYTES: raise StorageError('Project file exceeds the size limit.')
+        if hashlib.sha256(data).hexdigest()!=expected: raise StorageConflict('File changed since it was loaded. Reload it before deleting.')
+        if not isinstance(etag,str) or not etag: raise StorageError('Object storage did not return an object version.')
+        try:
+            # Delete only the exact version that was verified. A concurrent
+            # replacement must not be removed by a stale delete request.
+            self.client.delete_object(Bucket=self.bucket,Key=key,IfMatch=etag)
+        except Exception as exc:
+            raise StorageConflict('File changed while deleting. Reload it before deleting.') from exc
     def rename(self,owner,project,source,destination,expected):
         data=self.read(owner,project,source)
         if data is None or hashlib.sha256(data).hexdigest()!=expected: raise StorageConflict('File changed since it was loaded. Reload it before renaming.')
         if self.read(owner,project,destination) is not None: raise StorageConflict('A file already exists at the new path.')
         result=self.write(owner,project,destination,data,None); self.delete(owner,project,source,expected); return result
-    def list(self,owner,project):
-        prefix=_key(owner,project)+'/'; result=[]
+    def _objects(self,owner,project):
+        # _key() already ends with a slash for a project-level prefix.
+        prefix=_key(owner,project)
         for page in self.client.get_paginator('list_objects_v2').paginate(Bucket=self.bucket,Prefix=prefix):
             for item in page.get('Contents',[]):
-                path=safe_path(item['Key'][len(prefix):]); result.append((path,self.read(owner,project,path)))
+                key=item.get('Key')
+                if not isinstance(key,str) or not key.startswith(prefix):
+                    raise StorageError('Object storage returned an invalid project listing.')
+                path=key[len(prefix):]
+                if not path: continue
+                yield safe_path(path),key,item
+    def list(self,owner,project):
+        result=[]; total=0
+        for path,key,item in self._objects(owner,project):
+            if len(result)>=MAX_PROJECT_FILES: raise StorageError('Project exceeds file count limit.')
+            size=item.get('Size')
+            if not isinstance(size,int) or size<0 or size>MAX_PROJECT_FILE_BYTES:
+                raise StorageError('Project file exceeds the size limit.')
+            total+=size
+            if total>MAX_PROJECT_TOTAL_BYTES: raise StorageError('Project exceeds the total size limit.')
+            data=self.read(owner,project,path)
+            if data is None: raise StorageError('Object storage changed while the project was being read.')
+            if len(data)!=size: raise StorageError('Object storage returned an unexpected project file size.')
+            result.append((path,data))
         return result
     def delete_project(self,owner,project):
-        for path,_ in self.list(owner,project): self.client.delete_object(Bucket=self.bucket,Key=_key(owner,project,path))
+        keys=[key for _,key,_ in self._objects(owner,project)]
+        for key in keys: self.client.delete_object(Bucket=self.bucket,Key=key)
     def signed_download(self,owner,project,path,seconds=60):
         return self.client.generate_presigned_url('get_object',Params={'Bucket':self.bucket,'Key':_key(owner,project,path)},ExpiresIn=min(max(int(seconds),1),300))
     def backup_project(self,owner,project): return backup_project(self,owner,project)
@@ -184,21 +233,33 @@ def read_backup(archive_bytes: bytes) -> list[tuple[str, bytes]]:
     try:
         names=archive.namelist()
         if len(names)>501 or len(set(names))!=len(names) or 'manifest.json' not in names: raise StorageError('Invalid project backup manifest.')
+        manifest_info=archive.getinfo('manifest.json')
+        if (manifest_info.is_dir() or manifest_info.flag_bits & 0x1
+                or manifest_info.file_size<0 or manifest_info.file_size>2_000_000
+                or manifest_info.compress_size<0):
+            raise StorageError('Invalid project backup manifest.')
         raw=json.loads(archive.read('manifest.json'))
-        if raw.get('format')!='uad-storage-backup-v1' or len(raw.get('files',[]))>500: raise StorageError('Unsupported project backup format.')
-        entries=[]; total=0; declared={}
+        if not isinstance(raw,dict) or raw.get('format')!='uad-storage-backup-v1' or not isinstance(raw.get('files'),list) or len(raw['files'])>500: raise StorageError('Unsupported project backup format.')
+        declared={}; total=0
+        # Validate the complete member table before decompressing any file so a
+        # forged or oversized archive cannot consume memory first.
         for item in raw['files']:
-            path=safe_path(item['path']); name='files/'+path
+            if not isinstance(item,dict): raise StorageError('Invalid project backup file list.')
+            path=safe_path(item.get('path')); name='files/'+path
             if name not in names or name in declared: raise StorageError('Invalid project backup file list.')
             info=archive.getinfo(name)
+            if info.is_dir() or info.flag_bits & 0x1: raise StorageError('Encrypted or directory project backup entries are not allowed.')
             if info.file_size>1_000_000 or info.file_size<0 or info.compress_size<0: raise StorageError('Project backup size limit exceeded.')
             if (info.external_attr >> 16) & 0o170000 == 0o120000: raise StorageError('Symlinks are not allowed in project backups.')
             total+=info.file_size
             if total>20_000_000: raise StorageError('Project backup size limit exceeded.')
-            data=archive.read(name)
-            if len(data)!=item['size'] or hashlib.sha256(data).hexdigest()!=item['sha256']: raise StorageError('Project backup integrity check failed.')
-            declared[name]=True; entries.append((path,data))
+            declared[name]=(path,info,item)
         if set(names)!={'manifest.json',*declared.keys()}: raise StorageError('Unexpected project backup entries.')
+        entries=[]
+        for name,(path,info,item) in declared.items():
+            data=archive.read(name)
+            if len(data)!=item.get('size') or hashlib.sha256(data).hexdigest()!=item.get('sha256'): raise StorageError('Project backup integrity check failed.')
+            entries.append((path,data))
     except StorageError: raise
     except Exception as exc: raise StorageError('Invalid project backup archive.') from exc
     return entries

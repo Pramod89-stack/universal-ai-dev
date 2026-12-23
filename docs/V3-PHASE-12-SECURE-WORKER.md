@@ -70,12 +70,25 @@ expires after `UAD_TRANSFER_TOKEN_TTL_SECONDS` (15–300 seconds, default 90) an
 carries a maximum byte count. Workers never receive database, object-storage, or
 provider credentials, and no presigned URL is issued.
 
+Because claim tokens intentionally expire quickly, a long-running worker can
+refresh only its transfer authorization through
+`POST /api/internal/queue/{job_id}/transfer` with `{worker_id,
+attempt_generation}`. The endpoint requires the worker bearer credential and an
+active job whose worker, generation, lease, and cancellation state still match.
+It returns fresh scoped tokens without extending the lease or the absolute
+execution deadline. The worker client preserves the claim envelope, exposes the
+refresh call for long transfers, and uses the server-issued lease window to
+schedule heartbeats. `UAD_JOB_HEARTBEAT_SECONDS` may set a bounded interval, but
+the client caps it below the lease.
+
 `POST /api/internal/queue/{job_id}/snapshot` requires worker bearer
 authentication and a valid `download` token. It authorizes the active job through
 `jobs.worker_job()`, builds an archive from the owner-scoped project storage,
 registers the base snapshot privately, rejects jobs without a cloud project, and
 streams the archive with `X-UAD-Snapshot-Digest` and `X-UAD-Archive-Digest`
-headers plus `Cache-Control: no-store`.
+headers plus `Cache-Control: no-store`. The worker client independently verifies
+the archive digest and the canonical manifest digest, and recreates the manifest
+digest from validated members rather than trusting the headers alone.
 
 `POST /api/internal/queue/{job_id}/result` requires an `upload` token. It rejects
 oversized or invalid base64 input, requires a base snapshot already issued for
@@ -184,11 +197,16 @@ Focused tests include:
   deadlines, limits, stale workers, concurrent workflow transitions.
 - `backend/test_worker_lifecycle.py` — worker claim/ack/heartbeat/cancel/finish
   lifecycle, lease loss, local deadlines, shutdown, backoff, TLS-only transport.
+- `backend/test_worker_client.py` — claim-envelope compatibility, transfer-token
+  refresh, snapshot archive/manifest verification, and result upload validation.
+- `backend/test_worker_http_lifecycle.py` — real loopback FastAPI/worker HTTP
+  lifecycle (credential, lease, generation, transfer, review) using the SQLite
+  adapter as a clearly marked database test double.
 - `backend/test_transfer.py` — bounded snapshots, diffs, digest checks, token
-  scope/expiry/tampering.
-- `backend/test_worker_transfer_api.py` — snapshot/result bearer and token
-  authorization, size/base64 checks, base-snapshot requirement, private review
-  recording, and the production execution gate.
+  scope/expiry/tampering, and oversized-manifest rejection before decompression.
+- `backend/test_worker_transfer_api.py` — snapshot/result/refresh bearer and
+  token authorization, size/base64 checks, base-snapshot requirement, private
+  review recording, and the production execution gate.
 - `backend/test_reviews.py` — private review storage, stale-state rejection,
   explicit apply, rollback, interrupted-apply recovery.
 - `backend/test_sandbox.py` — manifest and NetworkPolicy hardening, digest
@@ -201,8 +219,9 @@ Focused tests include:
 
 **Not verified in this environment:** a real PostgreSQL concurrency/integration
 run and real gVisor/Kata/Firecracker isolation. The PostgreSQL integration test
-skips without a driver and `TEST_POSTGRES_URL`; sandbox tests are manifest/unit
-checks and do not prove a live cluster isolates workloads. Do not set the
-corresponding verification flags or enable hosted execution until those runs and
-the staging drill succeed. See `docs/V3-PHASE-12-OPERATIONS.md` and
-`deploy/`.
+now also asserts duplicate-acknowledgement idempotency, heartbeat lease metadata,
+and `worker_job()` generation/lease fencing, but it skips without a driver and
+`TEST_POSTGRES_URL`. Sandbox tests are manifest/unit checks and do not prove a
+live cluster isolates workloads. Do not set the corresponding verification flags
+or enable hosted execution until those runs and the staging drill succeed. See
+`docs/V3-PHASE-12-OPERATIONS.md` and `deploy/`.

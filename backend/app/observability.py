@@ -50,14 +50,15 @@ def metrics():
     """Return queue/lease/worker/review counters without sensitive payloads."""
     result = {"available": False}
     try:
+        now = _now()
         with connect() as db:
             job = db.execute(
                 "SELECT COUNT(*) FILTER (WHERE state='queued') AS queued,"
                 "COUNT(*) FILTER (WHERE state='claimed') AS claimed,"
                 "COUNT(*) FILTER (WHERE state='running') AS running,"
-                "COUNT(*) FILTER (WHERE state IN ('claimed','running') AND lease_expires_at IS NOT NULL AND lease_expires_at<=now()) AS expired_leases,"
-                "COUNT(*) FILTER (WHERE state IN ('claimed','running') AND deadline_at IS NOT NULL AND deadline_at<=now()) AS expired_deadlines "
-                "FROM jobs"
+                "COUNT(*) FILTER (WHERE state IN ('claimed','running') AND lease_expires_at IS NOT NULL AND lease_expires_at<=?) AS expired_leases,"
+                "COUNT(*) FILTER (WHERE state IN ('claimed','running') AND deadline_at IS NOT NULL AND deadline_at<=?) AS expired_deadlines "
+                "FROM jobs", (now, now)
             ).fetchone()
             workers = db.execute(
                 "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE revoked_at IS NOT NULL) AS revoked "

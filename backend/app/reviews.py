@@ -81,15 +81,17 @@ def register_snapshot(job, archive, metadata):
     try:
         existing = _artifact_store().get(key)
         if existing is not None:
-            if hmac.compare_digest(hashlib.sha256(existing).hexdigest(), hashlib.sha256(archive).hexdigest()):
-                return {"snapshot_digest": metadata["manifest_digest"], "archive_digest": metadata["archive_digest"],
-                        "files": metadata["files"], "size_bytes": len(existing)}
-            raise ReviewError("A different base snapshot was already issued for this attempt.")
-        _artifact_store().put(key, archive)
+            if not hmac.compare_digest(hashlib.sha256(existing).hexdigest(), hashlib.sha256(archive).hexdigest()):
+                raise ReviewError("A different base snapshot was already issued for this attempt.")
+        else:
+            _artifact_store().put(key, archive)
     except artifacts.ArtifactError as exc:
         raise ReviewError("Private artifact storage is unavailable.") from exc
     now = _now()
     try:
+        # Register even when the artifact bytes already exist. A previous
+        # request may have written the archive and then failed before the
+        # database row committed; the retry must repair that state.
         with connect() as db:
             _register_artifact(db, job_id=job_id, owner_id=owner_id, kind="snapshot",
                                key=key, data=archive, now=now)
@@ -129,13 +131,29 @@ def record_result(*, owner_id, job, base_archive, result_archive, base_snapshot_
     diff_bytes = json.dumps(diff, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     diff_artifact_digest = hashlib.sha256(diff_bytes).hexdigest()
     try:
+        with connect() as db:
+            existing = db.execute("SELECT * FROM job_reviews WHERE job_id=?", (job_id,)).fetchone()
+            if existing and existing["status"] in ("applied", "rolled_back"):
+                raise ReviewError("This job already has an applied result; retries cannot replace it.")
+    except ReviewError:
+        raise
+    except Exception as exc:
+        raise ReviewError("Could not record the review.") from exc
+    try:
         # The base snapshot must have been issued by this API before a result
-        # can be accepted.
+        # can be accepted. Never overwrite a different artifact for the same
+        # attempt generation; retries with identical bytes remain idempotent.
         stored_base = store.get(base_key)
         if stored_base is None or hashlib.sha256(stored_base).hexdigest() != hashlib.sha256(base_archive).hexdigest():
             raise ReviewError("Base snapshot was not issued for this attempt.")
+        for key, data, label in ((result_key, result_archive, "result"), (diff_key, diff_bytes, "diff")):
+            existing_artifact = store.get(key)
+            if existing_artifact is not None and hashlib.sha256(existing_artifact).hexdigest() != hashlib.sha256(data).hexdigest():
+                raise ReviewError(f"A different {label} was already recorded for this attempt.")
         store.put(result_key, result_archive)
         store.put(diff_key, diff_bytes)
+    except ReviewError:
+        raise
     except artifacts.ArtifactError as exc:
         raise ReviewError("Private artifact storage is unavailable.") from exc
     now = _now()

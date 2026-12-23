@@ -12,6 +12,8 @@ test('planning never triggers execution; approvals and execution are separate ca
   await client.approveExecution(9);
   await client.execute(9);
   assert.deepEqual(calls.slice(2).map(c => c.url), ['/api/v3/workflows/9/approve-plan', '/api/v3/workflows/9/approve-execution', '/api/v3/workflows/9/execute']);
+  assert.deepEqual(JSON.parse(calls[2].init.body), {});
+  assert.deepEqual(JSON.parse(calls[3].init.body), {});
   assert.ok(calls.every(c => c.init.method === 'POST'));
 });
 
@@ -40,4 +42,16 @@ test('provider routing options are explicit and separate from plan and execution
   assert.deepEqual(JSON.parse(calls[0].init.body), {provider:'codex_cli',consent_to_provider:true,fallback_provider:'gemini',consent_to_fallback:true});
   assert.equal(calls.length,1);
   assert.match(calls[0].url,/generate-plan$/);
+});
+
+test('hosted workflow history is scoped by project and read through the API', async () => {
+  const calls = [];
+  const client = createWorkflowClient(async (url, init) => { calls.push({url, init}); return {}; });
+  await client.list('a'.repeat(32));
+  await client.get(4);
+  assert.deepEqual(calls.map(c => c.url), [
+    `/api/v3/workflows?cloud_project_id=${'a'.repeat(32)}`,
+    '/api/v3/workflows/4',
+  ]);
+  assert.ok(calls.every(c => c.init.method === 'GET'));
 });

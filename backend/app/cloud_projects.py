@@ -14,6 +14,7 @@ from .storage import get_storage, StorageError, StorageConflict
 
 MAX_FILE_BYTES = 1_000_000
 MAX_PROJECT_FILES = 500
+MAX_PROJECT_TOTAL_BYTES = 20_000_000
 _FILE_LOCK = threading.RLock()
 
 class CloudProjectError(ValueError): pass
@@ -41,23 +42,20 @@ def _root(owner_id):
 
 def _project(owner_id, project_id, db=None):
     if not re.fullmatch(r'[0-9a-f]{32}', project_id or ''): raise CloudProjectError('Project not found.')
-    own_db = db is None
-    if own_db:
-        ctx = connect(); db = ctx.__enter__()
-    try:
-        row = db.execute('SELECT * FROM cloud_projects WHERE id=? AND owner_id=?', (project_id, owner_id)).fetchone()
-        if not row: raise CloudProjectError('Project not found.')
-        try: storage=get_storage()
-        except StorageError as exc: raise CloudProjectError('Project storage is unavailable.') from exc
-        if getattr(storage,'adapter',None)=='s3': return dict(row), None
-        folder = _root(owner_id) / project_id
-        if folder.is_symlink(): raise CloudProjectError('Project storage path failed validation.')
-        folder.mkdir(mode=0o700, exist_ok=True)
-        resolved = folder.resolve(strict=True)
-        if resolved.parent != _root(owner_id): raise CloudProjectError('Project storage path failed validation.')
-        return dict(row), resolved
-    finally:
-        if own_db: ctx.__exit__(None, None, None)
+    if db is None:
+        with connect() as db:
+            return _project(owner_id, project_id, db=db)
+    row = db.execute('SELECT * FROM cloud_projects WHERE id=? AND owner_id=?', (project_id, owner_id)).fetchone()
+    if not row: raise CloudProjectError('Project not found.')
+    try: storage=get_storage()
+    except StorageError as exc: raise CloudProjectError('Project storage is unavailable.') from exc
+    if getattr(storage,'adapter',None)=='s3': return dict(row), None
+    folder = _root(owner_id) / project_id
+    if folder.is_symlink(): raise CloudProjectError('Project storage path failed validation.')
+    folder.mkdir(mode=0o700, exist_ok=True)
+    resolved = folder.resolve(strict=True)
+    if resolved.parent != _root(owner_id): raise CloudProjectError('Project storage path failed validation.')
+    return dict(row), resolved
 
 def _safe_path(raw):
     if not isinstance(raw,str) or not raw or len(raw)>512 or '\x00' in raw or '\\' in raw or raw.startswith('/') or re.match(r'^[A-Za-z]:',raw):
@@ -144,8 +142,12 @@ def _write_file(owner_id,pid,rel,content,expected_sha256):
     except StorageError as exc: raise CloudProjectError(str(exc)) from exc
     exists=previous is not None; current=hashlib.sha256(previous).hexdigest() if exists else None
     if current != expected_sha256: raise FileConflict('File changed since it was loaded. Reload it before saving.')
-    if not exists and len(get(owner_id,pid)['files'])>=MAX_PROJECT_FILES: raise CloudProjectError('Project file count limit reached.')
+    files=get(owner_id,pid)['files']
+    if not exists and len(files)>=MAX_PROJECT_FILES: raise CloudProjectError('Project file count limit reached.')
     data=content.encode('utf-8')
+    previous_size=len(previous) if exists else 0
+    if sum(item['size'] for item in files)-previous_size+len(data)>MAX_PROJECT_TOTAL_BYTES:
+        raise CloudProjectError('Project total size limit reached.')
     try: digest=storage.write(owner_id,pid,rel,data,current)
     except StorageConflict as exc: raise FileConflict(str(exc)) from exc
     except StorageError as exc: raise CloudProjectError(str(exc)) from exc
@@ -166,11 +168,14 @@ class FileConflict(CloudProjectError): pass
 def delete(owner_id,pid):
     _require_mutations_allowed()
     _project(owner_id,pid)
+    # Remove storage first. If storage is unavailable, keep the database record
+    # so the owner can retry instead of leaving inaccessible orphaned files.
+    try: get_storage().delete_project(owner_id,pid)
+    except StorageError as exc: raise CloudProjectError('Project storage is unavailable.') from exc
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         cur=db.execute('DELETE FROM cloud_projects WHERE id=? AND owner_id=?',(pid,owner_id))
         if not cur.rowcount: raise CloudProjectError('Project not found.')
-    get_storage().delete_project(owner_id,pid)
 
 
 def delete_file(owner_id,pid,rel,expected_sha256):
@@ -192,6 +197,7 @@ def delete_file(owner_id,pid,rel,expected_sha256):
 def rename_file(owner_id,pid,old_path,new_path,expected_sha256):
     _require_mutations_allowed()
     with _FILE_LOCK:
+        _project(owner_id,pid)
         old_path='/'.join(_safe_path(old_path)); new_path='/'.join(_safe_path(new_path))
         try: digest=get_storage().rename(owner_id,pid,old_path,new_path,expected_sha256)
         except StorageConflict as exc: raise FileConflict(str(exc)) from exc
@@ -206,6 +212,20 @@ def rename_file(owner_id,pid,old_path,new_path,expected_sha256):
 
 def restore(owner_id,pid,archive_bytes):
     _require_mutations_allowed()
-    _project(owner_id,pid)
-    try: return get_storage().restore_project(owner_id,pid,archive_bytes)
-    except StorageError as exc: raise CloudProjectError(str(exc)) from exc
+    with _FILE_LOCK:
+        _project(owner_id,pid)
+        try:
+            storage_adapter=get_storage()
+            restored=storage_adapter.restore_project(owner_id,pid,archive_bytes)
+            files=storage_adapter.list(owner_id,pid)
+        except StorageError as exc: raise CloudProjectError(str(exc)) from exc
+        now=_now()
+        with connect() as db:
+            db.execute('DELETE FROM cloud_file_versions WHERE project_id=?',(pid,))
+            for rel,data in files:
+                rel='/'.join(_safe_path(rel))
+                db.execute('INSERT INTO cloud_file_versions(project_id,relative_path,digest,updated_at) VALUES(?,?,?,?)',
+                           (pid,rel,hashlib.sha256(data).hexdigest(),now))
+            cur=db.execute('UPDATE cloud_projects SET version=version+1,updated_at=? WHERE id=? AND owner_id=?',(now,pid,owner_id))
+            if not cur.rowcount: raise CloudProjectError('Project not found.')
+        return restored

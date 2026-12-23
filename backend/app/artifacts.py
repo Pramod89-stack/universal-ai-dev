@@ -17,7 +17,10 @@ from typing import Protocol
 
 from . import config
 
-MAX_ARTIFACT_BYTES = 25_000_000
+# A max-sized 20 MB project diff is stored as JSON with base64 file content,
+# which expands to roughly 27 MB. Keep the private artifact bound above that
+# serialized diff size while archive limits remain enforced by transfer.py.
+MAX_ARTIFACT_BYTES = 35_000_000
 _KEY = re.compile(r"^[A-Za-z0-9_./-]{1,300}$")
 
 

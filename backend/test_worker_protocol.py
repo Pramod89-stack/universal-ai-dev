@@ -368,6 +368,37 @@ class SecureWorkerProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(jobs.JobError, 'Stale worker attempt'):
             jobs.finish(item['id'], 'worker-fence', generation=first_generation, require_generation=True)
 
+    def test_acknowledge_retry_is_idempotent_for_the_same_attempt(self):
+        item = self._submit()
+        claimed = jobs.claim('worker-ack-retry')
+        generation = claimed['attempt_generation']
+        self.assertEqual(jobs.acknowledge(item['id'], 'worker-ack-retry',
+                                          generation=generation, require_generation=True), 'running')
+        first = self._job(item['id'])
+        # The response to the first acknowledgement may be lost in transit.
+        # Retrying the exact same attempt must not fail or restart the job.
+        self.assertEqual(jobs.acknowledge(item['id'], 'worker-ack-retry',
+                                          generation=generation, require_generation=True), 'running')
+        second = self._job(item['id'])
+        self.assertEqual(second['state'], 'running')
+        self.assertEqual(second['started_at'], first['started_at'])
+        self.assertEqual(second['attempt_generation'], generation)
+        self.assertEqual(self._worker('worker-ack-retry')['active_job_id'], item['id'])
+        self.assertEqual(jobs.finish(item['id'], 'worker-ack-retry',
+                                     generation=generation, require_generation=True), 'completed')
+
+    def test_heartbeat_reports_the_server_lease_window(self):
+        item = self._submit()
+        claimed = jobs.claim('worker-lease-window')
+        generation = claimed['attempt_generation']
+        jobs.acknowledge(item['id'], 'worker-lease-window', generation=generation, require_generation=True)
+        result = jobs.heartbeat(item['id'], 'worker-lease-window',
+                                generation=generation, require_generation=True)
+        self.assertTrue(result['valid'])
+        self.assertRegex(result['lease_expires_at'], r'^\d{4}-')
+        self.assertGreater(result['lease_remaining_seconds'], 0)
+        self.assertLessEqual(result['lease_remaining_seconds'], config.JOB_LEASE_SECONDS)
+
     def test_absolute_deadline_rejects_late_heartbeat_and_finish(self):
         item = self._submit()
         claimed = jobs.claim('worker-deadline')

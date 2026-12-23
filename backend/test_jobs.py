@@ -298,6 +298,37 @@ class SQLiteQueueStateTests(unittest.TestCase):
         with self._sqlite() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM workers').fetchone()[0], 0)
 
+    def test_worker_job_commits_expired_lease_recovery_before_raising(self):
+        item = self._submit(max_attempts=2)
+        jobs.claim('worker-expiry')
+        jobs.acknowledge(item['id'], 'worker-expiry')
+        self._expire(item['id'])
+        with self.assertRaisesRegex(jobs.JobError, 'lease'):
+            jobs.worker_job(item['id'], 'worker-expiry')
+        recovered = jobs.get(item['id'], 1)
+        self.assertEqual(recovered['state'], 'queued')
+        self.assertEqual(recovered['error_info'], 'Worker lease expired.')
+        self.assertIsNone(self._worker_active('worker-expiry'))
+
+    def test_active_for_workflow_is_not_limited_by_history_window(self):
+        active = self._submit(dedupe_key='active-workflow-job')
+        now = datetime.now(timezone.utc)
+        with self._sqlite() as db:
+            for index in range(105):
+                stamp = (now + timedelta(seconds=index + 1)).isoformat()
+                db.execute(
+                    "INSERT INTO jobs(id,owner_id,project_id,workflow_id,job_type,state,payload,"
+                    "created_at,scheduled_at,completed_at,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (f'history-{index}', 1, 'cloud-1', 1, 'approved_workflow', 'completed',
+                     json.dumps({'operation': 'approved_workflow_review'}), stamp, stamp, stamp,
+                     f'history-dedupe-{index}'),
+                )
+        self.assertNotIn(active['id'], [job['id'] for job in jobs.history(1)])
+        found = jobs.active_for_workflow(1, 1)
+        self.assertIsNotNone(found)
+        self.assertEqual(found['id'], active['id'])
+        self.assertIsNone(jobs.active_for_workflow(2, 1))
+
 
 if __name__ == '__main__':
     unittest.main()
