@@ -18,6 +18,8 @@ def _call(fn, *args):
 
 @router.get('/status')
 def status(): return git.status()
+@router.get('/repositories')
+def repositories(): return git.repositories()
 @router.post('/stage')
 def stage(body: PathsInput, request: Request):
     _origin(request)

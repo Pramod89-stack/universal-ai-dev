@@ -91,7 +91,7 @@ Current local backup tool usage:
 python scripts/workspace_backup.py backup /private/backups/uad-YYYYMMDD
 python scripts/workspace_backup.py verify /private/backups/uad-YYYYMMDD
 # Stop the service; move existing DB and owner-projects aside before restore.
-python scripts/workspace_backup.py restore /private/backups/uad-YYYYMMDD
+python scripts/workspace_backup.py restore /private/backups/uad-YYYYMMDD --confirm-empty-target
 python scripts/workspace_backup.py verify /private/backups/uad-YYYYMMDD
 ```
 

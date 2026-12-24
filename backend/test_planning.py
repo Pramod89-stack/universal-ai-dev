@@ -68,6 +68,27 @@ class PlanningTests(unittest.TestCase):
         self.assertIn('licensing',result['limitations']['chatgpt_plan_sharing'])
         self.assertNotIn('X'*32,repr(result))
         self.assertFalse(next(p for p in result['providers'] if p['name']=='codex_cli')['available'])
+    def test_provider_api_reasons_distinguish_configuration_missing_cli_and_sign_in(self):
+        from app.ai import ProviderRegistry
+        from app.api import planning
+        missing={'installed':False,'authenticated':False,'available':False,'model':None,'capabilities':{}}
+        signed_out={'installed':True,'authenticated':False,'available':False,'model':None,'capabilities':{}}
+        scenarios=(
+            ({}, missing, 'disabled by configuration; set UAD_CODEX_PLANNING_ENABLED=true', 'disabled by configuration; set UAD_GEMINI_ENABLED=true'),
+            ({'UAD_CODEX_PLANNING_ENABLED':'true','UAD_GEMINI_ENABLED':'true'}, missing, 'Codex CLI is not installed or not on PATH', 'GEMINI_API_KEY is missing'),
+            ({'UAD_CODEX_PLANNING_ENABLED':'true','UAD_GEMINI_ENABLED':'true','GEMINI_API_KEY':'weak-key-value'}, signed_out, 'Codex CLI is not signed in; run codex login', 'GEMINI_API_KEY is too short or a placeholder'),
+        )
+        for env, codex, codex_reason, gemini_reason in scenarios:
+            with self.subTest(env=tuple(env)), patch.dict(os.environ, env, clear=True), \
+                 patch.object(planning,'configured_registry',return_value=ProviderRegistry()), \
+                 patch.object(planning,'codex_cli_status',return_value=codex):
+                entries=planning.providers()['providers']
+            by_name={item['name']:item for item in entries}
+            self.assertEqual(by_name['codex_cli']['reason'],codex_reason)
+            self.assertEqual(by_name['gemini']['reason'],gemini_reason)
+            self.assertEqual(by_name['codex_cli']['connection_status'],'unavailable')
+            self.assertEqual(by_name['gemini']['connection_status'],'unavailable')
+            self.assertNotIn('weak-key-value',repr(entries))
 
 if __name__=='__main__': unittest.main()
 

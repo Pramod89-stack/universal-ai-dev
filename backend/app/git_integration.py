@@ -117,6 +117,23 @@ def _gh():
  try:r=subprocess.run([cli,'auth','status'],capture_output=True,timeout=10,check=False)
  except (OSError,subprocess.TimeoutExpired):return {'available':True,'authenticated':False,'message':'Could not check GitHub CLI authentication.'}
  return {'available':True,'authenticated':r.returncode==0,'message':'GitHub CLI is authenticated.' if r.returncode==0 else 'Not authenticated. Run gh auth login in Termux; credentials stay backend-side.'}
+def repositories():
+ cli=shutil.which('gh')
+ if not cli:return {'available':False,'repositories':[],'message':'GitHub CLI is missing. Install it and run gh auth login in Termux.'}
+ auth=_gh()
+ if not auth['authenticated']:return {'available':False,'repositories':[],'message':auth['message']}
+ try:r=subprocess.run([cli,'repo','list','--limit','100','--json','nameWithOwner,isPrivate,url'],stdin=subprocess.DEVNULL,capture_output=True,timeout=20,check=False,env=_env())
+ except (OSError,subprocess.TimeoutExpired):return {'available':False,'repositories':[],'message':'GitHub repository listing could not complete.'}
+ if r.returncode:return {'available':False,'repositories':[],'message':'GitHub repository listing failed. Check CLI network access and account permissions.'}
+ try:items=json.loads(r.stdout)
+ except (TypeError,json.JSONDecodeError):return {'available':False,'repositories':[],'message':'GitHub returned an invalid repository list.'}
+ if not isinstance(items,list) or len(items)>100:return {'available':False,'repositories':[],'message':'GitHub returned an invalid repository list.'}
+ result=[]
+ for item in items:
+  if not isinstance(item,dict) or not isinstance(item.get('nameWithOwner'),str) or not isinstance(item.get('isPrivate'),bool) or not isinstance(item.get('url'),str) or not item['url'].startswith('https://'):
+   return {'available':False,'repositories':[],'message':'GitHub returned an invalid repository entry.'}
+  result.append({'name':item['nameWithOwner'][:200],'private':item['isPrivate'],'url':item['url'][:500]})
+ return {'available':True,'repositories':result,'message':f'Loaded {len(result)} repositories from GitHub CLI.'}
 def status():
  try:
   root=_repo();ident=_ident(root);entries=_entries(root)

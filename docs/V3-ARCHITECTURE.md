@@ -1,7 +1,7 @@
 # Universal AI Dev — Version 3 Architecture
 
 ## Core principles
-- Preserve Version 2.
+- Preserve existing local data and registered project folders.
 - Develop Version 3 only on v3-dev.
 - Prefer free and documented integrations.
 - Never assume API access is free.
@@ -48,7 +48,7 @@ All approval rules must be enforced by the backend.
 - Require explicit consent before remote data transfer.
 
 ## Testing
-- Version 2 regression tests.
+- Local workflow regression tests.
 - Database migration tests.
 - Provider contract tests.
 - Approval state-machine tests.
@@ -57,15 +57,15 @@ All approval rules must be enforced by the backend.
 - Context and upload validation tests.
 
 ## Rollback
-- Keep Version 2 on main.
+- Keep the stable release on main.
 - Keep Version 3 on v3-dev.
 - Use additive database migrations.
 - Preserve task history and project files.
 - Disable new integrations through configuration.
 
-## Phase 2 implementation notes
-- Planning providers are backend-only and disabled until explicitly enabled in configuration.
-- Codex CLI planning uses its documented non-interactive exec interface in read-only mode, isolated from the registered project directory. It receives the user's request only; it does not receive project files.
+## Planning provider implementation notes
+- Planning providers are backend-only and disabled until explicitly enabled in configuration. Codex is reported available only when installed and authenticated; configured Gemini credentials are not treated as a verified API connection.
+- Codex CLI planning uses its documented non-interactive exec interface in read-only mode from an empty temporary directory. After explicit provider consent, the backend may include a bounded, secret-filtered local project context sample in the request; Codex is not given the registered project as its working directory.
 - Gemini uses the documented generateContent REST API and a backend-only API key. Key presence is never returned by status APIs.
 - Generated plans follow a validated JSON schema and are stored through the Phase 1 workflow state transition. Provider requests require explicit consent in the planning request.
 - ChatGPT-plan token sharing is not implemented. Licensing, eligibility, consent details, and preview availability remain open requirements.

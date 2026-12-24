@@ -121,6 +121,28 @@ class GitIntegrationTests(unittest.TestCase):
         with patch.object(git.shutil,'which',return_value='/usr/bin/gh'),patch.object(git.subprocess,'run',return_value=type('R',(),{'returncode':0})()) as run:
             result=git._gh()
         self.assertTrue(result['authenticated']);self.assertNotIn('token',repr(result).lower());self.assertEqual(run.call_args.args[0],['/usr/bin/gh','auth','status'])
+    def test_repository_list_uses_authenticated_gh_json_without_credentials(self):
+        payload=b'[{"nameWithOwner":"owner/repo","isPrivate":true,"url":"https://github.com/owner/repo"}]'
+        with patch.object(git.shutil,'which',return_value='/usr/bin/gh'), \
+             patch.object(git,'_gh',return_value={'authenticated':True,'message':'GitHub CLI is authenticated.'}), \
+             patch.object(git.subprocess,'run',return_value=subprocess.CompletedProcess([],0,payload,b'')) as run:
+            result=git.repositories()
+        self.assertTrue(result['available'])
+        self.assertEqual(result['repositories'],[{'name':'owner/repo','private':True,'url':'https://github.com/owner/repo'}])
+        self.assertEqual(run.call_args.args[0],['/usr/bin/gh','repo','list','--limit','100','--json','nameWithOwner,isPrivate,url'])
+        self.assertNotIn('token',repr(result).lower())
+    def test_repository_list_fails_closed_for_missing_auth_or_invalid_output(self):
+        with patch.object(git.shutil,'which',return_value=None):
+            self.assertFalse(git.repositories()['available'])
+        with patch.object(git.shutil,'which',return_value='/usr/bin/gh'), \
+             patch.object(git,'_gh',return_value={'authenticated':False,'message':'Not authenticated.'}), \
+             patch.object(git.subprocess,'run') as run:
+            self.assertFalse(git.repositories()['available']);run.assert_not_called()
+        with patch.object(git.shutil,'which',return_value='/usr/bin/gh'), \
+             patch.object(git,'_gh',return_value={'authenticated':True}), \
+             patch.object(git.subprocess,'run',return_value=subprocess.CompletedProcess([],1,b'',b'private-token-value')):
+            result=git.repositories()
+        self.assertFalse(result['available']);self.assertNotIn('private-token-value',repr(result))
     def test_missing_push_approval_and_auth_failure(self):
         with self.assertRaisesRegex(git.GitError,'push approval'):git.push('missing',True)
         with patch.object(git,'_gh',return_value={'authenticated':False,'message':'not logged in'}):

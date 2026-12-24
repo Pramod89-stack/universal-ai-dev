@@ -143,6 +143,32 @@ class GeminiProviderTests(unittest.TestCase):
         self.assertNotIn(key, repr(status))
         self.assertNotIn('api_key', repr(status).lower())
 
+    def test_codex_planning_is_not_registered_without_verified_login(self):
+        from app.ai import configured_registry
+        with patch.dict(os.environ, {'UAD_CODEX_PLANNING_ENABLED': 'true'}, clear=True), \
+             patch('app.ai.shutil.which', return_value='/usr/bin/codex'), \
+             patch('app.ai.codex_cli_status', return_value={'authenticated': False}):
+            self.assertEqual(configured_registry().status(), [])
+
+    def test_local_context_is_bounded_and_filters_sensitive_files(self):
+        from app.api.planning import _local_context
+        root = Path(tempfile.mkdtemp())
+        try:
+            (root / 'src').mkdir()
+            (root / 'src' / 'main.py').write_text('print("safe context")', encoding='utf-8')
+            (root / '.env').write_text('API_KEY=never-send-this', encoding='utf-8')
+            (root / 'credentials.json').write_text('{"token":"never-send-this"}', encoding='utf-8')
+            (root / 'settings.py').write_text("api_key = 'also-never-send-this-value'", encoding='utf-8')
+            context = _local_context(root)
+            self.assertIn('src/main.py', context)
+            self.assertIn('safe context', context)
+            self.assertNotIn('never-send-this', context)
+            self.assertNotIn('also-never-send-this-value', context)
+            self.assertLessEqual(len(context.encode('utf-8')), 41000)
+        finally:
+            import shutil
+            shutil.rmtree(root)
+
 
 class GeminiWorkflowSecurityTests(unittest.TestCase):
     def setUp(self):

@@ -39,7 +39,7 @@ The target's $0 constraint is not enough to make these suitable for a private pr
 
 ## Local migration and backup
 
-SQLite remains the local source of truth until a PostgreSQL cutover and restore rehearsal have been completed. Existing SQLite pre-migration backups remain intact, and the additive `0 -> 11` chain was verified here only against a copy of the real database. `scripts/workspace_backup.py` backs up local SQLite and local project files. The storage adapter also exposes ZIP project backups with file digests and safe restore into an empty project. Neither mechanism is a scheduled off-host backup service or a PostgreSQL/object-store backup. Keep an independent protected copy and rehearse restore before depending on cloud data.
+SQLite remains the local source of truth until a PostgreSQL cutover and restore rehearsal have been completed. Existing SQLite pre-migration backups remain intact, and the additive `0 -> 11` chain was verified here only against a copy of the real database. `scripts/workspace_backup.py` backs up local SQLite and the separate hosted `owner-projects` data directory; it does not copy registered local project folders. The storage adapter also exposes ZIP project backups with file digests and safe restore into an empty project. Neither mechanism is a scheduled off-host backup service or a PostgreSQL/object-store backup. Keep an independent protected copy and rehearse restore before depending on cloud data.
 
 ## HTTPS and secret configuration
 

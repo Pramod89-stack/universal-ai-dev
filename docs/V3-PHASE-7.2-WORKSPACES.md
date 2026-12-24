@@ -29,7 +29,7 @@ python scripts/workspace_backup.py backup /secure/backups/uad-$(date -u +%Y%m%dT
 python scripts/workspace_backup.py verify /secure/backups/uad-YYYYMMDDTHHMMSSZ
 ```
 
-The SQLite database is copied using SQLite's online backup API; the project directory is copied with symlink preservation so verification can reject unexpected links and check every tracked file digest. Keep multiple dated backups on separate storage. To restore, stop the service and move the current database and `owner-projects` directory to a separately named recovery location; restore refuses to overwrite either. Then run `python scripts/workspace_backup.py restore /secure/backups/<backup>` and verify the restored data before starting the service. Never remove the recovery copy until the workspace has been checked.
+The SQLite database is copied using SQLite's online backup API; the project directory is copied with symlink preservation so verification can reject unexpected links and check every tracked file digest. Keep multiple dated backups on separate storage. To restore, stop the service and move the current database and `owner-projects` directory to a separately named recovery location; restore refuses to overwrite either. Then run `python scripts/workspace_backup.py restore /secure/backups/<backup> --confirm-empty-target` and verify the restored data before starting the service. Never remove the recovery copy until the workspace has been checked.
 
 Verification checks SQLite `PRAGMA integrity_check`, every registered project directory, and every file digest recorded by the application. It does not verify provider credentials or local Termux project folders.
 

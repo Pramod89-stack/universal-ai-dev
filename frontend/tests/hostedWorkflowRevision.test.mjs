@@ -8,6 +8,19 @@ import { fileURLToPath } from 'node:url';
 // call sites directly instead of re-testing only the transport helper.
 const appPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'App.tsx');
 
+test('auth routing keeps workspace hooks in a separately mounted component', async () => {
+  const source = await readFile(appPath, 'utf8');
+  const appStart = source.indexOf('function App(){');
+  const workspaceStart = source.indexOf('function LocalWorkspace(', appStart);
+  assert.notEqual(appStart, -1, 'App component is missing');
+  assert.notEqual(workspaceStart, -1, 'LocalWorkspace component is missing');
+
+  const app = source.slice(appStart, workspaceStart);
+  assert.match(app, /return\s*<LocalWorkspace\s+authUser=\{authUser\}/);
+  assert.doesNotMatch(app, /useCallback\s*\(/, 'dashboard hooks must not run after auth routing returns');
+  assert.match(source.slice(workspaceStart), /function LocalWorkspace[\s\S]*?useCallback\s*\(/);
+});
+
 test('hosted and local plan revisions send the backend plan wrapper', async () => {
   const source = await readFile(appPath, 'utf8');
   const compact = source.replace(/\s+/g, '');

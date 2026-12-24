@@ -20,6 +20,30 @@ class BackendTests(unittest.TestCase):
   self.assertTrue(created); self.assertEqual(p['technology'], 'Node.js')
   set_active(p['id']); self.assertTrue(list_projects()[0]['active'])
   remove_project(p['id']); self.assertTrue(folder.exists())
+ def test_readding_active_project_reports_active_state(self):
+  from app.projects import add_project, set_active
+  folder = Path(self.temp.name) / 'active-existing'; folder.mkdir()
+  project, created = add_project(str(folder))
+  self.assertTrue(created); self.assertFalse(project['active'])
+  set_active(project['id'])
+  existing, created_again = add_project(str(folder))
+  self.assertFalse(created_again); self.assertTrue(existing['active'])
+ def test_rename_project_changes_only_registered_display_name(self):
+  from app.projects import add_project, rename_project, list_projects
+  from app.tasks import list_tasks
+  folder = Path(self.temp.name) / 'rename-safe'
+  folder.mkdir(); source = folder / 'important.txt'; source.write_text('keep this data')
+  project, _ = add_project(str(folder))
+  renamed = rename_project(project['id'], 'Renamed workspace')
+  self.assertEqual(renamed['name'], 'Renamed workspace')
+  self.assertEqual(renamed['path'], str(folder.resolve()))
+  self.assertEqual(source.read_text(), 'keep this data')
+  self.assertEqual(list_projects()[0]['name'], 'Renamed workspace')
+  self.assertEqual(list_tasks()[0]['kind'], 'project_renamed')
+  from app.api.projects import rename, ProjectRenameInput
+  self.assertEqual(rename(project['id'], ProjectRenameInput(name='API renamed'))['project']['name'], 'API renamed')
+  with self.assertRaisesRegex(ValueError, 'Enter a project name'):
+   rename_project(project['id'], '  ')
  def test_rejects_missing_and_file_paths(self):
   from app.projects import add_project, ProjectError
   with self.assertRaises(ProjectError): add_project(str(Path(self.temp.name) / 'missing'))

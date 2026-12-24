@@ -35,11 +35,13 @@ def add_project(raw: str):
  path = validate_project_path(raw)
  name = path.name or str(path)
  with connect() as db:
+  active = db.execute("SELECT value FROM settings WHERE key='active_project_id'").fetchone()
+  active_id = int(active['value']) if active and active['value'].isdigit() else None
   existing = db.execute('SELECT * FROM projects WHERE path=?', (str(path),)).fetchone()
-  if existing: return {**dict(existing), 'active': False}, False
+  if existing: return {**dict(existing), 'active': existing['id'] == active_id}, False
   cur = db.execute('INSERT INTO projects(name,path,technology) VALUES(?,?,?)', (name, str(path), detect_technology(path)))
   row = db.execute('SELECT * FROM projects WHERE id=?', (cur.lastrowid,)).fetchone()
-  created = {**dict(row), 'active': False}
+  created = {**dict(row), 'active': row['id'] == active_id}
  record_task('Project added', created['id'], 'project_added', created['path'])
  return created, True
 
@@ -49,6 +51,18 @@ def set_active(project_id: int):
   db.execute("UPDATE settings SET value=? WHERE key='active_project_id'", (str(project_id),))
  selected = next(p for p in list_projects() if p['id'] == project_id)
  record_task('Active project changed', project_id, 'project_activated', selected['name'])
+ return selected
+
+def rename_project(project_id: int, name: str):
+ name = name.strip()
+ if not name: raise ProjectError('Enter a project name.')
+ if len(name) > 100: raise ProjectError('Project names must be 100 characters or fewer.')
+ with connect() as db:
+  row = db.execute('SELECT * FROM projects WHERE id=?', (project_id,)).fetchone()
+  if not row: raise ProjectError('Project not found.')
+  db.execute('UPDATE projects SET name=? WHERE id=?', (name, project_id))
+ selected = next(p for p in list_projects() if p['id'] == project_id)
+ record_task('Project renamed', project_id, 'project_renamed', f"{row['name']} → {name}")
  return selected
 
 def remove_project(project_id: int):

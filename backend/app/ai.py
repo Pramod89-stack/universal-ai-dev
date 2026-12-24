@@ -135,7 +135,9 @@ def configured_registry():
     registry=ProviderRegistry()
     if os.environ.get('UAD_CODEX_PLANNING_ENABLED','').lower()=='true':
         exe=shutil.which('codex')
-        if exe:
+        # The CLI must be signed in before it is offered as an available
+        # planner. A configured executable alone is not a usable provider.
+        if exe and codex_cli_status(exe)['authenticated']:
             model=os.environ.get('UAD_CODEX_MODEL','default')
             models=list(dict.fromkeys([x.strip() for x in os.environ.get('UAD_CODEX_MODELS',model).split(',') if x.strip()]))
             if model not in models: models.insert(0,model)

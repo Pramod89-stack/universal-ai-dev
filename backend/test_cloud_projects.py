@@ -89,10 +89,30 @@ class CloudProjectTests(unittest.TestCase):
         restored_root=self.root/'restored'
         restored_root.mkdir()
         with patch.object(config,'DB_PATH',restored_root/'universal_ai_dev.sqlite3'), patch.object(config,'DATA_DIR',restored_root/'data'):
-            backup.restore(destination)
+            with self.assertRaisesRegex(SystemExit,'explicit confirmation'):
+                backup.restore(destination)
+            backup.restore(destination,confirmed=True)
             with patch.object(database,'DB_PATH',restored_root/'universal_ai_dev.sqlite3'):
                 self.assertEqual(cloud_projects.read_file(self.owner,p['id'],'hello.txt')['content'],'durable')
             backup.verify(destination)
+
+    def test_restore_stages_both_targets_before_install_and_cleans_failed_copy(self):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('workspace_backup',Path(__file__).resolve().parents[1]/'scripts'/'workspace_backup.py')
+        backup=importlib.util.module_from_spec(spec); spec.loader.exec_module(backup)
+        source=self.root/'staged-backup'
+        with patch.object(config,'DB_PATH',self.root/'state.sqlite3'), patch.object(config,'DATA_DIR',self.root/'data'):
+            p=cloud_projects.create(self.owner,'Restore staging')
+            cloud_projects.write_file(self.owner,p['id'],'safe.txt','safe',None)
+            backup.backup(source)
+        target=self.root/'staged-target'; target.mkdir()
+        target_db=target/'universal_ai_dev.sqlite3'; target_data=target/'data'
+        with patch.object(config,'DB_PATH',target_db), patch.object(config,'DATA_DIR',target_data), \
+             patch.object(backup.shutil,'copytree',side_effect=OSError('fixture copy failure')):
+            with self.assertRaisesRegex(OSError,'fixture copy failure'):
+                backup.restore(source,confirmed=True)
+        self.assertFalse(target_db.exists())
+        self.assertFalse((target_data/'owner-projects').exists())
 
     def test_persistence_after_database_reopen_and_explicit_delete(self):
         p=cloud_projects.create(self.owner,'Persistent')

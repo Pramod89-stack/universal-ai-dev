@@ -11,3 +11,26 @@
 .auth-shell{min-height:100vh;display:grid;place-items:center;padding:24px;background:#f6f5fb}.auth-card{width:min(420px,100%);display:grid;gap:16px;padding:32px}.auth-card h1{margin:0}.auth-card p{margin:0;color:#667085}.auth-card label{display:grid;gap:7px;font-size:14px}.auth-card input{padding:12px;border:1px solid #d7d9e0;border-radius:8px;font:inherit}.auth-card .text-button{justify-self:center}
 .cloud-shell{max-width:1200px;margin:0 auto;padding:28px;min-height:100vh;background:#f7f7fb;color:#25283a}.cloud-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px}.cloud-header>div{display:grid;grid-template-columns:42px 1fr;column-gap:12px}.cloud-header .brand-mark{grid-row:span 2}.cloud-header h1{margin:0;font-size:22px}.cloud-header p{margin:4px 0;color:#687084;font-size:13px}.cloud-layout{display:grid;grid-template-columns:minmax(250px,330px) minmax(0,1fr);gap:16px}.cloud-projects,.cloud-editor{padding:18px;min-width:0}.cloud-projects h2,.cloud-project-title h2,.cloud-welcome h2{margin:0 0 14px}.cloud-search{display:grid;gap:6px;font-size:12px;color:#687084}.cloud-search input,.cloud-create input,.cloud-edit input{width:100%;padding:10px;border:1px solid #dfe2eb;border-radius:8px;font:inherit}.cloud-create{display:flex;gap:7px;margin:12px 0}.cloud-create .button{white-space:nowrap}.cloud-import{display:flex;justify-content:center;position:relative;margin:0 0 12px}.cloud-import input{position:absolute;inset:0;opacity:0;width:100%;cursor:pointer}.cloud-project{display:block;text-align:left;width:100%;padding:11px;border:0;border-top:1px solid #eceef3;background:white;color:inherit;cursor:pointer}.cloud-project.picked,.cloud-file.picked{background:#f1efff}.cloud-project b,.cloud-project small{display:block}.cloud-project small{margin-top:4px;color:#747b8d;font-size:11px}.cloud-project-title{display:flex;gap:7px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #eceef3;padding-bottom:14px}.cloud-project-title>div{flex:1;min-width:160px}.cloud-project-title h2{margin:0 0 4px}.cloud-project-title small,.cloud-note{color:#747b8d;font-size:11px}.cloud-files{padding:14px 0}.cloud-files h3,.cloud-edit h3{font-size:14px;margin:0 0 9px}.cloud-file{display:flex;gap:8px;align-items:center;width:100%;padding:8px;border:0;border-top:1px solid #eceef3;background:white;text-align:left;color:inherit}.cloud-file span{flex:1;overflow-wrap:anywhere}.cloud-file small{color:#747b8d}.cloud-edit{border-top:1px solid #eceef3;padding-top:14px}.cloud-edit-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.cloud-edit textarea{width:100%;height:min(48vh,460px);min-height:220px;resize:vertical;margin-top:10px;padding:12px;border:1px solid #dfe2eb;border-radius:8px;font:13px/1.5 monospace}.cloud-empty{color:#777f91;font-size:13px}.cloud-welcome{display:grid;place-content:center;min-height:380px;text-align:center}.cloud-note{margin-top:14px}.cloud-shell .alert{margin-bottom:14px}@media(max-width:720px){.cloud-shell{padding:16px}.cloud-layout{grid-template-columns:1fr}.cloud-header h1{font-size:18px}.cloud-project-title{align-items:flex-start}.cloud-project-title>div{flex-basis:100%}}
 .infrastructure-status{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:12px 16px;margin:0 0 16px;font-size:11px;color:#596174}.infrastructure-status>b{color:#25283a}.infrastructure-status span{padding:5px 8px;border-radius:6px;background:#f2f3f7}
+
+/* Termux phone layouts: keep primary controls comfortable and panes contained. */
+@media(max-width:760px){
+  .icon-button{width:44px;height:44px;flex-shrink:0}
+  .nav-item{min-height:44px}
+  .button{min-height:44px}
+  .workflow-provider{display:flex;flex-direction:column;align-items:stretch;gap:10px}
+  .workflow-provider label{flex-wrap:wrap;min-width:0}
+  .workflow-provider select{max-width:100%;min-width:0}
+  .workflow-current>div{min-width:0;overflow-wrap:anywhere}
+  .task-summary{gap:9px}
+  .codex-output,.git-diff{max-width:100%;font-size:11px}
+  .cloud-create{flex-wrap:wrap}
+  .cloud-create input{min-width:0;flex:1 1 100%}
+  .cloud-edit-head{flex-wrap:wrap}
+  .cloud-header{flex-wrap:wrap;gap:12px}
+  .cloud-header>div{min-width:0}
+  .cloud-edit-head h3{flex:1 1 100%;overflow-wrap:anywhere}
+}
+.github-repository-list{list-style:none;margin:10px 0 0;padding:0;max-height:240px;overflow:auto;border-top:1px solid #eceef3}
+.github-repository-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 2px;border-bottom:1px solid #eceef3;min-width:0}
+.github-repository-list a{min-width:0;overflow-wrap:anywhere;color:#574caa}
+.github-repository-list small{flex-shrink:0;color:#747b8d}
